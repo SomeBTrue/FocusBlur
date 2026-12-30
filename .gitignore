@@ -1,0 +1,5 @@
+*.scr
+*.exe
+*.log
+glass_work/
+*.pdb

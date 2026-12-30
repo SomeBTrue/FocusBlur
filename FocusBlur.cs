@@ -83,7 +83,7 @@ namespace FocusBlur
         public const int PadPx = 96;
         public const double BalanceWindow = 600.0;  // seconds
         const int Slots = 60;                        // drops per column per window (one slot = 10 s)
-        const double HueCyclesPerWindow = 90.0;      // 0.15 hue/s
+        const double HueCyclesPerWindow = 121.0;      // ~0.20 hue/s, 121 whole cycles per 10 min (decorrelates hue from the 10 s slots)
         const double HueOffset = 0.78;               // left edge starts purple
         const int Seed = 0x5EED;
 
@@ -300,6 +300,75 @@ namespace FocusBlur
         public readonly List<double> HeadLog = new List<double>();
         public int TrackColumn = -1;
 
+        // One continuous raindrop per drop: a rounded, brighter head at the bottom that tapers
+        // smoothly upward into a continuous fading tail. Drawn per small-buffer pixel with
+        // analytic coverage, so the position is continuous (sub-pixel smooth motion).
+        void PlotDrop(double cx, double headY, double tailLen, double bright, double hue)
+        {
+            const double headR = 3.3;     // head half-width, small px (~13 px on screen)
+            const double headRy = 3.9;    // head half-height (slightly elongated)
+            const double tailTop = 0.45;  // tail half-width at the very top
+            double top = headY - tailLen;
+            double bottom = headY + headRy;
+            int y0 = (int)Math.Floor(top + PadSmall), y1 = (int)Math.Ceiling(bottom + PadSmall);
+            if (y0 < 0) y0 = 0;
+            if (y1 > sh) y1 = sh;
+            double left = cx - headR + PadSmall, right = cx + headR + PadSmall;
+            int x0 = (int)Math.Floor(left) - 1, x1 = (int)Math.Ceiling(right) + 1;
+            if (x0 < 0) x0 = 0;
+            if (x1 > sw) x1 = sw;
+            double ccx = cx + PadSmall;
+            for (int yy = y0; yy < y1; yy++)
+            {
+                double py = yy + 0.5 - PadSmall; // content coords
+                double hw, inten, vcov = 1.0;
+                if (py >= headY)
+                {
+                    double dy = (py - headY) / headRy;
+                    if (dy >= 1.0) continue;
+                    hw = headR * Math.Sqrt(1.0 - dy * dy);
+                    inten = 1.0;
+                    // antialias bottom tip vertically
+                    double distBottom = bottom - py;
+                    if (distBottom < 1.0) vcov = Math.Max(0.0, distBottom);
+                }
+                else
+                {
+                    double u = (headY - py) / tailLen; // 0 at head -> 1 at tail tip
+                    if (u >= 1.0) continue;
+                    hw = tailTop + (headR - tailTop) * Math.Pow(1.0 - u, 0.75);
+                    inten = Math.Pow(1.0 - u, 1.25) * 0.9;
+                    double distTop = py - top;
+                    if (distTop < 1.0) vcov = Math.Max(0.0, distTop);
+                }
+                if (inten < 0.015) continue;
+                int r, g, b;
+                Hsv(hue, Math.Min(1.0, inten * 1.05) * bright, out r, out g, out b);
+                if (py >= headY - headRy * 0.9)
+                {
+                    // brighter head
+                    double k = 1.0 - Math.Min(1.0, Math.Abs(py - headY) / (headRy * 1.2));
+                    r = Math.Min(255, r + (int)(70 * k)); g = Math.Min(255, g + (int)(70 * k)); b = Math.Min(255, b + (int)(70 * k));
+                }
+                int o = yy * stride + x0 * 4;
+                for (int xx = x0; xx < x1; xx++, o += 4)
+                {
+                    double px = xx + 0.5;
+                    double d = Math.Abs(px - ccx);
+                    // horizontal coverage with ~1 px soft edge
+                    double cov = hw + 0.5 - d;
+                    if (cov <= 0) continue;
+                    if (cov > 1.0) cov = 1.0;
+                    cov *= vcov;
+                    int bb = (int)(b * cov + 0.5), gg = (int)(g * cov + 0.5), rr = (int)(r * cov + 0.5);
+                    int nb = buf[o] + bb; buf[o] = (byte)(nb > 255 ? 255 : nb);
+                    int ng = buf[o + 1] + gg; buf[o + 1] = (byte)(ng > 255 ? 255 : ng);
+                    int nr = buf[o + 2] + rr; buf[o + 2] = (byte)(nr > 255 ? 255 : nr);
+                    buf[o + 3] = 255;
+                }
+            }
+        }
+
         public void RenderSmall(double t)
         {
             Array.Clear(buf, 0, buf.Length);
@@ -317,34 +386,12 @@ namespace FocusBlur
                 {
                     int v = tmp[di].Variant;
                     int trail = VarTrail[v];
-                    // continuous head position in cells (no flooring) -> smooth sub-pixel motion
                     double headF = -(trail + padRows) + (t - tmp[di].Start) * VarSpeed[v];
                     double bright = VarBright[v];
                     if (c == TrackColumn) HeadLog.Add((headF * CellPitch + PadSmall) * Scale);
-                    for (int i = 0; i <= trail; i++)
-                    {
-                        double cellF = headF - i;
-                        if (cellF < -padRows - 1) break;
-                        if (cellF > rows + padRows + 1) continue;
-                        double u = (double)i / (trail + 1);
-                        double f = i == 0 ? 1.0 : Math.Pow(1.0 - u, 1.1) * 0.80;
-                        if (f < 0.03) continue;
-                        int r, g, b;
-                        Hsv(hue, Math.Min(1.0, f * 1.05) * bright, out r, out g, out b);
-                        double w, h;
-                        if (i == 0)
-                        {
-                            r = Math.Min(255, r + 70); g = Math.Min(255, g + 70); b = Math.Min(255, b + 70);
-                            w = 6.4; h = 7.6;
-                        }
-                        else
-                        {
-                            double size = 5.8 - 2.6 * u;
-                            w = size; h = 7.2 - 1.6 * u;
-                        }
-                        double cy = cellF * CellPitch + CellPitch / 2.0;
-                        PlotSquareF(cx, cy, w, h, r, g, b);
-                    }
+                    double headY = headF * CellPitch + CellPitch / 2.0;
+                    double tailLen = (trail + 1) * CellPitch;
+                    PlotDrop(cx, headY, tailLen, bright, hue);
                 }
             }
         }
