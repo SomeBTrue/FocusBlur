@@ -175,30 +175,44 @@ namespace FocusBlur
             return (stratum + jitter) / cols * maxPhase;
         }
 
-        // Draw a soft-edged square (corners slightly attenuated so it reads as a rounded square through glass)
-        void PlotSquare(int x, int y, int r, int g, int b)
+        // Draw a rounded square centered at (cx, cy) in small-buffer coordinates, with fractional
+        // position: each pixel gets the exact area overlap with the square, and corner pixels are
+        // softened so the square reads as rounded through the glass.
+        void PlotSquareF(double cx, double cy, double w, double h, int r, int g, int b)
         {
-            x += PadSmall;
-            y += PadSmall;
-            int x1 = Math.Min(sw, x + sqW);
-            int y1 = Math.Min(sh, y + sqH);
-            int x0 = x < 0 ? 0 : x;
-            int y0 = y < 0 ? 0 : y;
+            double left = cx - w / 2.0 + PadSmall;
+            double top = cy - h / 2.0 + PadSmall;
+            double right = left + w;
+            double bottom = top + h;
+            int x0 = (int)Math.Floor(left), x1 = (int)Math.Ceiling(right);
+            int y0 = (int)Math.Floor(top), y1 = (int)Math.Ceiling(bottom);
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > sw) x1 = sw;
+            if (y1 > sh) y1 = sh;
+            double corner = Math.Min(w, h) * 0.32;
             for (int yy = y0; yy < y1; yy++)
             {
-                bool edgeY = (yy == y || yy == y + sqH - 1);
+                double cy0 = Math.Max(top, yy), cy1 = Math.Min(bottom, yy + 1);
+                double covY = cy1 - cy0;
+                if (covY <= 0) continue;
+                double py = yy + 0.5;
+                double dyEdge = Math.Min(py - top, bottom - py);
                 int o = yy * stride + x0 * 4;
                 for (int xx = x0; xx < x1; xx++, o += 4)
                 {
-                    bool edgeX = (xx == x || xx == x + sqW - 1);
-                    int rr = r, gg = g, bb = b;
-                    if (edgeX && edgeY)
+                    double cx0 = Math.Max(left, xx), cx1 = Math.Min(right, xx + 1);
+                    double covX = cx1 - cx0;
+                    if (covX <= 0) continue;
+                    double cov = covX * covY;
+                    double px = xx + 0.5;
+                    double dxEdge = Math.Min(px - left, right - px);
+                    if (dxEdge < corner && dyEdge < corner)
                     {
-                        // round the 4 corners softly
-                        rr = (rr * 115) >> 8;
-                        gg = (gg * 115) >> 8;
-                        bb = (bb * 115) >> 8;
+                        double k = (corner - dxEdge) * (corner - dyEdge) / (corner * corner);
+                        cov *= 1.0 - 0.6 * k;
                     }
+                    int bb = (int)(b * cov + 0.5), gg = (int)(g * cov + 0.5), rr = (int)(r * cov + 0.5);
                     int nb = buf[o] + bb; buf[o] = (byte)(nb > 255 ? 255 : nb);
                     int ng = buf[o + 1] + gg; buf[o + 1] = (byte)(ng > 255 ? 255 : ng);
                     int nr = buf[o + 2] + rr; buf[o + 2] = (byte)(nr > 255 ? 255 : nr);
@@ -271,42 +285,68 @@ namespace FocusBlur
 
         readonly List<Drop> tmp = new List<Drop>();
 
+        // Raindrop shape: head square (i = 0, bottom) is brighter, slightly larger and a little
+        // elongated; trail squares above it taper in size and fade with distance from the head.
+        // Squares are taller than before so the gaps are small and the trail reads as one falling drop.
+        public const double CellPitch = 8.0;
+        public readonly List<double> HeadLog = new List<double>();
+        public int TrackColumn = -1;
+
         public void RenderSmall(double t)
         {
             Array.Clear(buf, 0, buf.Length);
             double shift = t * (HueCyclesPerWindow / BalanceWindow);
             int padRows = 2;
+            HeadLog.Clear();
             for (int c = 0; c < cols; c++)
             {
                 int x = (c - colOffset) * colStep;
-                if (x + sqW < -PadSmall || x > sw - PadSmall) continue;
-                double hue = HueOffset + (x + 0.5) / Math.Max(1, sw - PadSmall * 2) - shift;
+                if (x + colStep < -PadSmall || x > sw - PadSmall) continue;
+                double cx = x + colStep / 2.0;
+                double hue = HueOffset + (x + colStep / 2.0) / Math.Max(1, sw - PadSmall * 2) - shift;
                 DropsAt(c, t, tmp);
                 for (int di = 0; di < tmp.Count; di++)
                 {
                     int v = tmp[di].Variant;
                     int trail = VarTrail[v];
+                    // continuous head position in cells (no flooring) -> smooth sub-pixel motion
                     double headF = -(trail + padRows) + (t - tmp[di].Start) * VarSpeed[v];
-                    int head = (int)Math.Floor(headF);
                     double bright = VarBright[v];
+                    if (c == TrackColumn) HeadLog.Add((headF * CellPitch + PadSmall) * Scale);
                     for (int i = 0; i <= trail; i++)
                     {
-                        int row = head - i;
-                        if (row < -padRows) break;
-                        if (row > rows + padRows) continue;
-                        double f = i == 0 ? 1.0 : Math.Pow(1.0 - (double)i / (trail + 1), 1.2) * 0.85;
+                        double cellF = headF - i;
+                        if (cellF < -padRows - 1) break;
+                        if (cellF > rows + padRows + 1) continue;
+                        double u = (double)i / (trail + 1);
+                        double f = i == 0 ? 1.0 : Math.Pow(1.0 - u, 1.1) * 0.80;
                         if (f < 0.03) continue;
                         int r, g, b;
                         Hsv(hue, Math.Min(1.0, f * 1.05) * bright, out r, out g, out b);
+                        double w, h;
                         if (i == 0)
                         {
-                            r = Math.Min(255, r + 50); g = Math.Min(255, g + 50); b = Math.Min(255, b + 50);
+                            r = Math.Min(255, r + 70); g = Math.Min(255, g + 70); b = Math.Min(255, b + 70);
+                            w = 6.4; h = 7.6;
                         }
-                        int y = row * cellH;
-                        PlotSquare(x, y, r, g, b);
+                        else
+                        {
+                            double size = 5.8 - 2.6 * u;
+                            w = size; h = 7.2 - 1.6 * u;
+                        }
+                        double cy = cellF * CellPitch + CellPitch / 2.0;
+                        PlotSquareF(cx, cy, w, h, r, g, b);
                     }
                 }
             }
+        }
+
+        public List<double> HeadsAt(int column, double t)
+        {
+            TrackColumn = column;
+            RenderSmall(t);
+            TrackColumn = -1;
+            return new List<double>(HeadLog);
         }
     }
 
@@ -1090,6 +1130,27 @@ namespace FocusBlur
                     f1 = proc.TotalProcessorTime;
                     log.AppendLine("exit fade frame (blend + present): cpu " + ((f1 - f0).TotalMilliseconds / ff).ToString("F2", CultureInfo.InvariantCulture)
                         + " ms, wall " + (fw.Elapsed.TotalMilliseconds / ff).ToString("F2", CultureInfo.InvariantCulture) + " ms");
+                }
+                // 10 consecutive hold frames at 60 fps timing, plus tracked drop-head positions
+                log.AppendLine("== consecutive hold frames at 60 fps (t = 20.000 s + n/60)");
+                int trackCol = 40;
+                List<double> prevHeads = null;
+                for (int n = 0; n < 10; n++)
+                {
+                    double tt = 20.0 + n / 60.0;
+                    Bitmap bs = r.RenderFrame(1.0, tt, 1.0);
+                    SaveSmall(bs, Path.Combine(outDir, "seq_" + n.ToString("D2") + ".png"), 1280);
+                    List<double> heads = r.rain.HeadsAt(trackCol, tt);
+                    StringBuilder sb = new StringBuilder();
+                    sb.Append("  seq " + n.ToString("D2") + " t=" + tt.ToString("F4", CultureInfo.InvariantCulture) + " col" + trackCol + " heads(padded screen y):");
+                    for (int k = 0; k < heads.Count; k++)
+                    {
+                        sb.Append(" " + heads[k].ToString("F2", CultureInfo.InvariantCulture));
+                        if (prevHeads != null && k < prevHeads.Count)
+                            sb.Append(" (d=" + (heads[k] - prevHeads[k]).ToString("+0.00;-0.00", CultureInfo.InvariantCulture) + ")");
+                    }
+                    log.AppendLine(sb.ToString());
+                    prevHeads = heads;
                 }
                 log.AppendLine("working set MB: " + (proc.WorkingSet64 / 1048576));
             }
