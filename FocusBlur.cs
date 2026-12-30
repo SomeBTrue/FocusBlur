@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace FocusBlur
@@ -72,7 +73,7 @@ namespace FocusBlur
     sealed class SquareRain
     {
         public const int Scale = 8;
-        public const int PadPx = 48;
+        public const int PadPx = 96;
         public const double BalanceWindow = 600.0;  // seconds
         const int Slots = 60;                        // drops per column per window (one slot = 10 s)
         const double HueCyclesPerWindow = 90.0;      // 0.15 hue/s, same speed as before
@@ -314,7 +315,7 @@ namespace FocusBlur
     // Shared renderer: builds the blurred/glass frames into bitmaps, with no window.
     sealed class Renderer : IDisposable
     {
-        public const int Pad = 48;
+        public const int Pad = 96;
         public const int LevelCount = 6;
         public const double IntroSeconds = 1.8;
         public const double ExitSeconds = 0.7;
@@ -330,7 +331,7 @@ namespace FocusBlur
         const float LumLevel = 0.55f;
         const float GlassDim = 1.0f;     // desktop already dimmed by DeskDim before the rain is added
         const double DeskDim = 0.20;     // overall level; tuned so the result matches the old ~20% dim feel
-        const int GrainAmount = 7;        // +/- grain levels (at output), subtle
+        const int GrainAmount = 1;        // static grain, +/-1 level on the 1/8 buffer (barely perceptible)
 
         public Bitmap[] levels;
         public Bitmap frame;
@@ -340,6 +341,13 @@ namespace FocusBlur
         public SquareRain rain;
         public readonly int screenW, screenH;
         Bitmap glassSmall;
+        public Bitmap glassFull;
+        byte[] deskCache;
+        int deskStride;
+        byte[] outBufCache;
+        public Bitmap sharpScreen;   // sharp desktop at screen size
+        public Bitmap glassStill;    // precomputed full glass frame (rain at t = IntroSeconds, no drift)
+        public Bitmap fadeBuf;       // crossfade output
         byte[] noise;      // tile of grain
         const int NoiseSize = 256;
         int[] mapX0, mapX1, mapWX;
@@ -355,6 +363,11 @@ namespace FocusBlur
             smallDesktop = BuildSmallDesktop(levels[0], rain.Width, rain.Height);
             glassSmall = new Bitmap(Math.Max(1, (screenW + Pad * 2) / GlassDown), Math.Max(1, (screenH + Pad * 2) / GlassDown), PixelFormat.Format32bppArgb);
             rainBig = new Bitmap(Math.Max(1, (screenW + Pad * 2) / 2), Math.Max(1, (screenH + Pad * 2) / 2), PixelFormat.Format32bppArgb);
+            glassFull = new Bitmap(rainBig.Width * 2, rainBig.Height * 2, PixelFormat.Format32bppArgb);
+            sharpScreen = new Bitmap(screenW, screenH, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(sharpScreen))
+                g.DrawImage(levels[0], new Rectangle(0, 0, screenW, screenH), new Rectangle(Pad, Pad, screenW, screenH), GraphicsUnit.Pixel);
+            fadeBuf = new Bitmap(screenW, screenH, PixelFormat.Format32bppArgb);
             noise = BuildNoise();
         }
 
@@ -451,7 +464,7 @@ namespace FocusBlur
         public static void Drift(double t, out float dx, out float dy)
         {
             // Whole cycles per 10-minute window: X completes 2 cycles (period 300 s), Y completes 3 (period 200 s).
-            double amp = Pad - 6;
+            double amp = 42;
             dx = (float)(Math.Sin(2.0 * Math.PI * t / 300.0) * amp);
             dy = (float)(Math.Sin(2.0 * Math.PI * t / 200.0 + 1.3) * amp);
         }
@@ -486,16 +499,23 @@ namespace FocusBlur
             if (smallComposite == null)
                 smallComposite = new Bitmap(sw, sh, PixelFormat.Format32bppArgb);
 
-            BitmapData sd = smallDesktop.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            if (deskCache == null)
+            {
+                BitmapData sd0 = smallDesktop.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                deskCache = new byte[sd0.Stride * sh];
+                Marshal.Copy(sd0.Scan0, deskCache, 0, deskCache.Length);
+                deskStride = sd0.Stride;
+                smallDesktop.UnlockBits(sd0);
+            }
             BitmapData cd = smallComposite.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-            byte[] desk = new byte[sd.Stride * sh];
-            Marshal.Copy(sd.Scan0, desk, 0, desk.Length);
+            byte[] desk = deskCache;
             byte[] rainBuf = rain.Buffer;
-            byte[] outBuf = new byte[cd.Stride * sh];
+            if (outBufCache == null || outBufCache.Length != cd.Stride * sh) outBufCache = new byte[cd.Stride * sh];
+            byte[] outBuf = outBufCache;
             double rainAmt = progress * RainStrength;
             for (int y = 0; y < sh; y++)
             {
-                int srow = y * sd.Stride;
+                int srow = y * deskStride;
                 int drow = y * cd.Stride;
                 int rrow = y * rain.Stride;
                 for (int x = 0; x < sw; x++)
@@ -513,17 +533,20 @@ namespace FocusBlur
                 }
             }
             Marshal.Copy(outBuf, 0, cd.Scan0, outBuf.Length);
-            smallDesktop.UnlockBits(sd);
-            smallComposite.UnlockBits(cd);
+                        smallComposite.UnlockBits(cd);
 
             // Downscale the 1/8 composite to... it is already 1/8. Blur at 1/8 with small radius keeps shapes faintly visible.
-            BoxBlur(smallComposite, 1, 3);
+            BoxBlur(smallComposite, 2, 3);
             long q2 = Stopwatch.GetTimestamp();
             Grade(smallComposite, (float)progress);
             long q3 = Stopwatch.GetTimestamp();
-            UpscaleBilinear(smallComposite, rainBig);
+            if (!UseDirect)
+            {
+                UpscaleBilinear(smallComposite, rainBig);
+                Double2x(rainBig, glassFull);
+            }
             long q4 = Stopwatch.GetTimestamp();
-            AddGrain(rainBig, t);
+            AddStaticGrain(smallComposite);
             long q5 = Stopwatch.GetTimestamp();
             double f = 1000.0 / Stopwatch.Frequency;
             TRain += (q1 - q0) * f; TBlur += (q2 - q1) * f; TGrade += (q3 - q2) * f; TUp += (q4 - q3) * f; TGrain += (q5 - q4) * f;
@@ -570,6 +593,34 @@ namespace FocusBlur
             if (v <= 0) return 0;
             if (v >= 255) return 255;
             return (byte)(v + 0.5f);
+        }
+
+        // Static, very faint grain on the 1/8 buffer: same pattern every frame, so it never shimmers.
+        void AddStaticGrain(Bitmap bmp)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            BitmapData d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            int stride = d.Stride;
+            byte[] px = new byte[stride * h];
+            Marshal.Copy(d.Scan0, px, 0, px.Length);
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * stride;
+                for (int x = 0; x < w; x++)
+                {
+                    int n = noise[(y & (NoiseSize - 1)) * NoiseSize + (x & (NoiseSize - 1))] - 128;
+                    int add = n * GrainAmount / 128;
+                    if (add == 0) continue;
+                    int i = row + x * 4;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        int v = px[i + k] + add;
+                        px[i + k] = (byte)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                    }
+                }
+            }
+            Marshal.Copy(px, 0, d.Scan0, px.Length);
+            bmp.UnlockBits(d);
         }
 
         // Grain on the half-size output; pattern shifts every frame so it averages out and never sits still.
@@ -725,6 +776,203 @@ namespace FocusBlur
             dstBmp.UnlockBits(dd);
         }
 
+
+        // Fast 2x upscale with bilinear-ish weights (0.25/0.75), parallel over rows.
+        unsafe void Double2x(Bitmap srcBmp, Bitmap dstBmp)
+        {
+            int sw = srcBmp.Width, sh = srcBmp.Height;
+            int dw = dstBmp.Width, dh = dstBmp.Height;
+            BitmapData sd = srcBmp.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData dd = dstBmp.LockBits(new Rectangle(0, 0, dw, dh), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            IntPtr sp0 = sd.Scan0, dp0 = dd.Scan0;
+            int ss = sd.Stride, ds = dd.Stride;
+            Parallel.For(0, dh, y =>
+            {
+                byte* sp = (byte*)sp0.ToPointer();
+                byte* dp = (byte*)dp0.ToPointer();
+                // source coordinate: (y + 0.5)/2 - 0.5
+                int ya, yb, wy;
+                if ((y & 1) == 0) { ya = y / 2 - 1; yb = y / 2; wy = 1; }   // weights 1/4, 3/4 -> use 64/192
+                else { ya = y / 2; yb = y / 2 + 1; wy = 3; }
+                if (ya < 0) ya = 0;
+                if (yb > sh - 1) yb = sh - 1;
+                if (ya > sh - 1) ya = sh - 1;
+                byte* r0 = sp + ya * ss;
+                byte* r1 = sp + yb * ss;
+                byte* dst = dp + y * ds;
+                int wa = 4 - wy; // quarters
+                for (int x = 0; x < dw; x++, dst += 4)
+                {
+                    int xa, xb, wx;
+                    if ((x & 1) == 0) { xa = x / 2 - 1; xb = x / 2; wx = 1; }
+                    else { xa = x / 2; xb = x / 2 + 1; wx = 3; }
+                    if (xa < 0) xa = 0;
+                    if (xb > sw - 1) xb = sw - 1;
+                    if (xa > sw - 1) xa = sw - 1;
+                    int a = xa * 4, b = xb * 4;
+                    int wxx = 4 - wx;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        int top = r0[a + k] * wxx + r0[b + k] * wx;
+                        int bot = r1[a + k] * wxx + r1[b + k] * wx;
+                        dst[k] = (byte)((top * wa + bot * wy + 8) >> 4);
+                    }
+                    dst[3] = 255;
+                }
+            });
+            srcBmp.UnlockBits(sd);
+            dstBmp.UnlockBits(dd);
+        }
+
+        [DllImport("gdi32.dll")]
+        static extern bool BitBlt(IntPtr hdcDest, int x, int y, int w, int h, IntPtr hdcSrc, int sx, int sy, int rop);
+
+        IntPtr cachedBmp = IntPtr.Zero, cachedDC = IntPtr.Zero, cachedOld = IntPtr.Zero;
+
+        // Copy a screen-sized region of the padded full glass image into dest, offset by (sx, sy).
+        unsafe void CopyGlass(Bitmap dest, int sx, int sy)
+        {
+            Bitmap src = glassFull;
+            int w = screenW, h = screenH;
+            if (sx < 0) sx = 0;
+            if (sy < 0) sy = 0;
+            if (sx > src.Width - w) sx = src.Width - w;
+            if (sy > src.Height - h) sy = src.Height - h;
+            BitmapData ds = src.LockBits(new Rectangle(0, 0, src.Width, src.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData dd = dest.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            IntPtr ps0 = ds.Scan0, pd0 = dd.Scan0;
+            int ss = ds.Stride, sd = dd.Stride;
+            Parallel.For(0, h, y =>
+            {
+                byte* ps = (byte*)ps0.ToPointer() + (y + sy) * ss + sx * 4;
+                byte* pd = (byte*)pd0.ToPointer() + y * sd;
+                int n = w * 4;
+                for (int i = 0; i < n; i++) pd[i] = ps[i];
+            });
+            src.UnlockBits(ds);
+            dest.UnlockBits(dd);
+        }
+
+        // Blend a over b by alpha (0..255) into dst, all screen-sized.
+        unsafe void Blend(Bitmap a, Bitmap b, int alpha, Bitmap dst)
+        {
+            int w = screenW, h = screenH;
+            BitmapData da = a.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData db = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData dd = dst.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            IntPtr pa0 = da.Scan0, pb0 = db.Scan0, pd0 = dd.Scan0;
+            int sa = da.Stride, sb = db.Stride, sd = dd.Stride;
+            int ia = 256 - alpha;
+            Parallel.For(0, h, y =>
+            {
+                byte* pa = (byte*)pa0.ToPointer() + y * sa;
+                byte* pb = (byte*)pb0.ToPointer() + y * sb;
+                byte* pd = (byte*)pd0.ToPointer() + y * sd;
+                int n = w * 4;
+                for (int i = 0; i < n; i++)
+                    pd[i] = (byte)((pa[i] * ia + pb[i] * alpha) >> 8);
+            });
+            a.UnlockBits(da);
+            b.UnlockBits(db);
+            dst.UnlockBits(dd);
+        }
+
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC2(IntPtr hdc);
+        static IntPtr presentBmp = IntPtr.Zero, presentDC = IntPtr.Zero, presentOld = IntPtr.Zero;
+        static Bitmap presentSrc;
+        public static bool UseBitBlt = Environment.GetEnvironmentVariable("FB_BITBLT") != "0";
+
+        // Present a screen-sized bitmap to a Graphics using BitBlt with a cached HBITMAP refreshed by SetDIBits? 
+        public static void Present(Graphics g, Bitmap bmp)
+        {
+            if (!UseBitBlt) { g.DrawImageUnscaled(bmp, 0, 0); return; }
+            IntPtr hb = bmp.GetHbitmap();
+            IntPtr hd = g.GetHdc();
+            IntPtr hs = CreateCompatibleDC(hd);
+            IntPtr old = SelectObject(hs, hb);
+            BitBlt(hd, 0, 0, bmp.Width, bmp.Height, hs, 0, 0, SRCCOPY);
+            SelectObject(hs, old);
+            DeleteDC(hs);
+            g.ReleaseHdc(hd);
+            DeleteObject(hb);
+        }
+
+
+        int[] dmapX0, dmapX1, dmapWX;
+        // Upscale the 1/8 composite straight to the screen-sized frame with bilinear sampling, cropped by (sx, sy) in full-res padded pixels.
+        unsafe void UpscaleDirect(Bitmap srcBmp, Bitmap dst, int sx, int sy)
+        {
+            int sw = srcBmp.Width, sh = srcBmp.Height;
+            int dw = screenW, dh = screenH;
+            const int F = 8; // full-res pixels per small pixel (Scale)
+            if (sx < 0) sx = 0;
+            if (sy < 0) sy = 0;
+            if (sx > glassFull.Width - dw) sx = glassFull.Width - dw;
+            if (sy > glassFull.Height - dh) sy = glassFull.Height - dh;
+            if (dmapX0 == null)
+            {
+                dmapX0 = new int[dw]; dmapX1 = new int[dw]; dmapWX = new int[dw];
+            }
+            for (int x = 0; x < dw; x++)
+            {
+                float fx = (x + sx + 0.5f) / F - 0.5f;
+                int x0 = (int)Math.Floor(fx);
+                float wx = fx - x0;
+                int x1 = x0 + 1;
+                if (x0 < 0) { x0 = 0; wx = 0; }
+                if (x1 >= sw) x1 = sw - 1;
+                if (x0 >= sw) { x0 = sw - 1; }
+                dmapX0[x] = x0 * 4; dmapX1[x] = x1 * 4; dmapWX[x] = (int)(wx * 256f + 0.5f);
+            }
+            BitmapData sd = srcBmp.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData dd = dst.LockBits(new Rectangle(0, 0, dw, dh), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            IntPtr sp0 = sd.Scan0, dp0 = dd.Scan0;
+            int ss = sd.Stride, ds = dd.Stride;
+            int[] mx0 = dmapX0, mx1 = dmapX1, mw = dmapWX;
+            Parallel.For(0, dh, y =>
+            {
+                byte* sp = (byte*)sp0.ToPointer();
+                byte* dp = (byte*)dp0.ToPointer();
+                float fy = (y + sy + 0.5f) / F - 0.5f;
+                int y0 = (int)Math.Floor(fy);
+                float wyf = fy - y0;
+                int y1 = y0 + 1;
+                if (y0 < 0) { y0 = 0; wyf = 0; }
+                if (y1 >= sh) y1 = sh - 1;
+                if (y0 >= sh) y0 = sh - 1;
+                int wy = (int)(wyf * 256f + 0.5f);
+                byte* row0 = sp + y0 * ss;
+                byte* row1 = sp + y1 * ss;
+                byte* d = dp + y * ds;
+                for (int x = 0; x < dw; x++, d += 4)
+                {
+                    int i00 = mx0[x];
+                    int i10 = mx1[x];
+                    int wx = mw[x];
+                    int iw = 256 - wx;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        int top = (row0[i00 + k] * iw + row0[i10 + k] * wx) >> 8;
+                        int bot = (row1[i00 + k] * iw + row1[i10 + k] * wx) >> 8;
+                        d[k] = (byte)((top * (256 - wy) + bot * wy) >> 8);
+                    }
+                    d[3] = 255;
+                }
+            });
+            srcBmp.UnlockBits(sd);
+            dst.UnlockBits(dd);
+        }
+
+        public static bool UseDirect = Environment.GetEnvironmentVariable("FB_DIRECT") != "0";
+
+        public void PrepareStills()
+        {
+            BuildGlassComposite(IntroSeconds, 1.0);
+            glassStill = new Bitmap(screenW, screenH, PixelFormat.Format32bppArgb);
+            if (UseDirect) UpscaleDirect(smallComposite, glassStill, Pad, Pad);
+            else CopyGlass(glassStill, Pad, Pad);
+        }
+
         [DllImport("gdi32.dll")]
         static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, int rop);
         [DllImport("gdi32.dll")]
@@ -774,51 +1022,54 @@ namespace FocusBlur
             }
         }
 
-        // progress: 0 = sharp desktop, 1 = full glass. t = seconds since start (drives rain, hue, drift, grain).
+        // progress: 0 = sharp desktop, 1 = full glass. t = seconds since start (drives rain, hue, drift).
         // driftAmount: 0..1 scales drift (0 during intro).
-        public void RenderFrame(double progress, double t, double driftAmount)
+        // Hold frames render into 'frame'. Fades write into fadeBuf (crossfade of cached stills).
+        public Bitmap RenderFrame(double progress, double t, double driftAmount)
         {
-            using (Graphics fg = Graphics.FromImage(frame))
+            if (glassStill == null) PrepareStills();
+            if (progress >= 0.999)
             {
-                fg.Clear(Color.Black);
-                fg.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                fg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                BuildGlassComposite(t, 1.0);
                 float dx, dy;
                 Drift(t, out dx, out dy);
                 dx = (float)(dx * driftAmount);
                 dy = (float)(dy * driftAmount);
-                float x = -Pad + dx;
-                float y = -Pad + dy;
-
-                if (progress <= 0.001)
-                {
-                    DrawLevel(fg, levels[0], x, y, 1f);
-                }
-                else if (progress >= 0.999)
-                {
-                    BuildGlassComposite(t, 1.0);
-                    StretchBitmap(fg, rainBig, (int)Math.Round(x), (int)Math.Round(y), rainBig.Width * 2, rainBig.Height * 2);
-                }
-                else
-                {
-                    double pos = progress * (LevelCount - 1);
-                    int i0 = (int)Math.Floor(pos);
-                    if (i0 >= LevelCount - 1) i0 = LevelCount - 2;
-                    if (i0 < 0) i0 = 0;
-                    float frac = (float)(pos - i0);
-                    DrawLevel(fg, levels[i0], x, y, 1f);
-                    if (frac > 0.01f)
-                        DrawLevel(fg, levels[i0 + 1], x, y, frac);
-                    int dim = (int)Math.Round(progress * 0.80 * 255.0);
-                    if (dim > 0)
-                    {
-                        using (SolidBrush b = new SolidBrush(Color.FromArgb(dim, 0, 0, 0)))
-                            fg.FillRectangle(b, new Rectangle(0, 0, frame.Width, frame.Height));
-                    }
-                    BuildGlassComposite(t, progress);
-                    DrawImageScaledAlpha(fg, rainBig, x, y, (float)progress);
-                }
+                if (UseDirect) UpscaleDirect(smallComposite, frame, Pad - (int)Math.Round(dx), Pad - (int)Math.Round(dy));
+                else CopyGlass(frame, Pad - (int)Math.Round(dx), Pad - (int)Math.Round(dy));
+                return frame;
             }
+            if (progress <= 0.001)
+                return sharpScreen;
+            // Fade: crossfade sharp desktop <-> precomputed glass. No rain/blur/upscale per frame.
+            int alpha = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, progress)) * 256.0);
+            if (alpha > 256) alpha = 256;
+            Blend(sharpScreen, glassStill, alpha, fadeBuf);
+            return fadeBuf;
+        }
+
+        // Exit fade from the exact last displayed frame back to the sharp desktop.
+        public Bitmap RenderExit(Bitmap lastShown, double progress, Bitmap dst)
+        {
+            if (progress <= 0.001) return sharpScreen;
+            int alpha = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, progress)) * 256.0);
+            if (alpha > 256) alpha = 256;
+            Blend(sharpScreen, lastShown, alpha, dst);
+            return dst;
+        }
+
+        public static Bitmap CloneBitmap(Bitmap b)
+        {
+            Bitmap c = new Bitmap(b.Width, b.Height, PixelFormat.Format32bppArgb);
+            BitmapData s = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData d = c.LockBits(new Rectangle(0, 0, c.Width, c.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            int n = Math.Min(Math.Abs(s.Stride), Math.Abs(d.Stride)) * b.Height;
+            byte[] buf = new byte[n];
+            Marshal.Copy(s.Scan0, buf, 0, n);
+            Marshal.Copy(buf, 0, d.Scan0, n);
+            b.UnlockBits(s);
+            c.UnlockBits(d);
+            return c;
         }
 
         public void Dispose()
@@ -843,19 +1094,25 @@ namespace FocusBlur
         const double IntroSeconds = Renderer.IntroSeconds;
         const double ExitSeconds = Renderer.ExitSeconds;
 
+        [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint p);
+        [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint p);
+        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+
         Renderer renderer;
-        readonly Timer animTimer;
-        readonly Timer driftTimer;
-        readonly Timer watchdog;
         readonly Stopwatch clock = Stopwatch.StartNew();
-        DateTime phaseStart;
-        double holdStartT = -1;
         Point mouseStart;
         bool mouseArmed;
         bool closingAnim;
         bool finished;
         double progress;
         double exitFrom;
+        double exitStartT;
+        double introStartT;
+        double holdStartT = -1;
+        Bitmap lastShown;
+        Bitmap exitSource;
+        Bitmap exitTarget;
+        Bitmap presented;
 
         public BlurForm()
         {
@@ -875,18 +1132,10 @@ namespace FocusBlur
             {
                 renderer = new Renderer(shot);
             }
-
-            animTimer = new Timer();
-            animTimer.Interval = 33;
-            animTimer.Tick += OnAnimTick;
-
-            driftTimer = new Timer();
-            driftTimer.Interval = 4000;
-            driftTimer.Tick += delegate { if (!closingAnim) Invalidate(); };
-
-            watchdog = new Timer();
-            watchdog.Interval = 2500;
-            watchdog.Tick += delegate { Finish(); };
+            // Precompute the glass still before the window appears, so the first painted frame is the sharp desktop
+            // and the fade never waits on the expensive blur.
+            renderer.PrepareStills();
+            presented = renderer.sharpScreen;
         }
 
         protected override void OnShown(EventArgs e)
@@ -895,75 +1144,99 @@ namespace FocusBlur
             mouseStart = Cursor.Position;
             mouseArmed = true;
             progress = 0;
-            phaseStart = DateTime.UtcNow;
-            animTimer.Start();
             Activate();
+            Update(); // paint the sharp desktop immediately
+            introStartT = clock.Elapsed.TotalSeconds;
+            timeBeginPeriod(1);
+            try { RunLoop(); }
+            finally { timeEndPeriod(1); }
         }
 
-        void OnAnimTick(object sender, EventArgs e)
+        void RunLoop()
         {
-            double elapsed = (DateTime.UtcNow - phaseStart).TotalSeconds;
-            if (!closingAnim)
+            while (!finished && !IsDisposed)
             {
-                progress = Math.Min(1.0, elapsed / IntroSeconds);
-                if (progress >= 1.0)
+                long frameStart = Stopwatch.GetTimestamp();
+                Application.DoEvents();
+                if (finished || IsDisposed) break;
+                double now = clock.Elapsed.TotalSeconds;
+                Bitmap next;
+                bool fading;
+                if (!closingAnim)
                 {
-                    progress = 1.0;
-                    if (holdStartT < 0) holdStartT = clock.Elapsed.TotalSeconds;
-                    driftTimer.Start();
+                    double el = now - introStartT;
+                    progress = Math.Min(1.0, el / IntroSeconds);
+                    if (progress >= 1.0 && holdStartT < 0) holdStartT = now;
+                    double driftAmount = 0;
+                    if (holdStartT >= 0) driftAmount = Math.Min(1.0, (now - holdStartT) / 3.0);
+                    next = renderer.RenderFrame(progress, now - introStartT, driftAmount);
+                    fading = progress < 1.0;
                 }
-            }
-            else
-            {
-                double t = Math.Min(1.0, elapsed / ExitSeconds);
-                progress = exitFrom * (1.0 - t);
-                if (t >= 1.0)
+                else
                 {
-                    progress = 0;
+                    double tt = Math.Min(1.0, (now - exitStartT) / ExitSeconds);
+                    progress = exitFrom * (1.0 - tt);
+                    if (tt >= 1.0)
+                    {
+                        presented = renderer.sharpScreen;
+                        Invalidate();
+                        Update();
+                        Finish();
+                        break;
+                    }
+                    next = renderer.RenderExit(exitSource, progress, exitTarget);
+                    fading = true;
+                }
+                if (!ReferenceEquals(next, presented))
+                {
+                    presented = next;
                     Invalidate();
-                    Finish();
-                    return;
+                    Update();
+                }
+                lastShown = presented;
+
+                // fades at the monitor refresh (~144 Hz target, paced to vsync via DwmFlush), hold at 60 fps
+                double target = fading ? 1.0 / 120.0 : 1.0 / 60.0;
+                if (fading)
+                {
+                    try { DwmFlush(); } catch { }
+                }
+                while (true)
+                {
+                    double spent = (Stopwatch.GetTimestamp() - frameStart) / (double)Stopwatch.Frequency;
+                    if (spent >= target) break;
+                    if (target - spent > 0.002) System.Threading.Thread.Sleep(1);
+                    else System.Threading.Thread.SpinWait(50);
+                    if (finished) break;
                 }
             }
-            Invalidate();
         }
 
         void BeginExit()
         {
             if (finished || closingAnim) return;
             closingAnim = true;
-            driftTimer.Stop();
             exitFrom = progress;
-            phaseStart = DateTime.UtcNow;
-            animTimer.Start();
-            watchdog.Start();
+            exitStartT = clock.Elapsed.TotalSeconds;
+            // fade from exactly what is on screen now
+            // No copy: the exit blend writes into whichever buffer is not the one on screen.
+            exitSource = lastShown == null ? renderer.sharpScreen : lastShown;
+            exitTarget = ReferenceEquals(exitSource, renderer.frame) ? renderer.fadeBuf : renderer.frame;
         }
 
         void Finish()
         {
             if (finished) return;
             finished = true;
-            animTimer.Stop();
-            driftTimer.Stop();
-            watchdog.Stop();
             Close();
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            if (renderer == null) { g.Clear(Color.Black); return; }
-            double t = clock.Elapsed.TotalSeconds;
-            double driftAmount = 0;
-            if (holdStartT >= 0)
-            {
-                // ease drift in over 3 s after the intro so nothing jumps
-                driftAmount = Math.Min(1.0, (t - holdStartT) / 3.0);
-                if (closingAnim) driftAmount *= Math.Max(0.0, Math.Min(1.0, progress));
-            }
-            renderer.RenderFrame(progress, t, driftAmount);
+            if (renderer == null || presented == null) { g.Clear(Color.Black); return; }
             g.CompositingMode = CompositingMode.SourceCopy;
-            g.DrawImageUnscaled(renderer.frame, 0, 0);
+            g.DrawImageUnscaled(presented, 0, 0);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -990,6 +1263,7 @@ namespace FocusBlur
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            finished = true;
             Cursor.Show();
             if (renderer != null) renderer.Dispose();
             base.OnFormClosed(e);
@@ -1058,25 +1332,26 @@ namespace FocusBlur
                 foreach (double tt in introT)
                 {
                     double p = Math.Min(1.0, tt / Renderer.IntroSeconds);
-                    r.RenderFrame(p, tt, 0);
-                    SaveSmall(r.frame, Path.Combine(outDir, "intro_" + tt.ToString("F2", CultureInfo.InvariantCulture) + ".png"), 1280);
+                    Bitmap bi = r.RenderFrame(p, tt, 0);
+                    SaveSmall(bi, Path.Combine(outDir, "intro_" + tt.ToString("F2", CultureInfo.InvariantCulture) + ".png"), 1280);
                 }
                 // hold frames at several times
                 double[] holdT = { 5, 20, 60, 150, 300 };
                 foreach (double tt in holdT)
                 {
-                    r.RenderFrame(1.0, tt, 1.0);
-                    SaveSmall(r.frame, Path.Combine(outDir, "hold_" + tt.ToString("F0", CultureInfo.InvariantCulture) + ".png"), 2560);
-                    log.AppendLine("hold t=" + tt + " mean luma: " + MeanLuma(r.frame).ToString("F2", CultureInfo.InvariantCulture));
+                    Bitmap bh = r.RenderFrame(1.0, tt, 1.0);
+                    SaveSmall(bh, Path.Combine(outDir, "hold_" + tt.ToString("F0", CultureInfo.InvariantCulture) + ".png"), 2560);
+                    log.AppendLine("hold t=" + tt + " mean luma: " + MeanLuma(bh).ToString("F2", CultureInfo.InvariantCulture));
                 }
-                r.RenderFrame(1.0, 20, 1.0);
-                r.frame.Save(Path.Combine(outDir, "hold_full.png"), ImageFormat.Png);
+                Bitmap bf = r.RenderFrame(1.0, 20, 1.0);
+                bf.Save(Path.Combine(outDir, "hold_full.png"), ImageFormat.Png);
+                bf.Save(Path.Combine(outDir, "preview-glass2.png"), ImageFormat.Png);
                 // exit
                 double[] exitP = { 0.66, 0.33 };
                 foreach (double p in exitP)
                 {
-                    r.RenderFrame(p, 30, p);
-                    SaveSmall(r.frame, Path.Combine(outDir, "exit_" + p.ToString("F2", CultureInfo.InvariantCulture) + ".png"), 1280);
+                    Bitmap be = r.RenderExit(bf, p, r.fadeBuf);
+                    SaveSmall(be, Path.Combine(outDir, "exit_" + p.ToString("F2", CultureInfo.InvariantCulture) + ".png"), 1280);
                 }
 
                 // CPU timing: full hold frames, as the live screensaver would draw them
@@ -1085,12 +1360,13 @@ namespace FocusBlur
                 TimeSpan c0 = proc.TotalProcessorTime;
                 Stopwatch sw = Stopwatch.StartNew();
                 int frames = 90;
+                using (Bitmap tmpKeep = new Bitmap(r.screenW, r.screenH, PixelFormat.Format32bppArgb))
+                using (Graphics tgKeep = Graphics.FromImage(tmpKeep))
                 for (int i = 0; i < frames; i++)
                 {
                     r.RenderFrame(1.0, 40 + i * 0.033, 1.0);
                     long z0 = Stopwatch.GetTimestamp();
-                    using (Bitmap tmp = new Bitmap(r.screenW, r.screenH, PixelFormat.Format32bppArgb))
-                    using (Graphics tg = Graphics.FromImage(tmp)) { tg.DrawImageUnscaled(r.frame, 0, 0); }
+                    Renderer.Present(tgKeep, r.frame);
                     Renderer.TPresent += (Stopwatch.GetTimestamp() - z0) * 1000.0 / Stopwatch.Frequency;
                     // include the present step (copy frame to a target) to mimic painting
                 }
@@ -1102,6 +1378,31 @@ namespace FocusBlur
                 log.AppendLine("estimated CPU at 30 fps: " + (cpuMs * 30 / 10).ToString("F1", CultureInfo.InvariantCulture) + "% of one core (render only)");
                 log.AppendLine("stages ms: rain " + (Renderer.TRain / 95).ToString("F1") + " blur " + (Renderer.TBlur / 95).ToString("F1") + " grade " + (Renderer.TGrade / 95).ToString("F1") + " up " + (Renderer.TUp / 95).ToString("F1") + " grain " + (Renderer.TGrain / 95).ToString("F1"));
                 log.AppendLine("present copy ms: " + (Renderer.TPresent / 90).ToString("F1"));
+                double fadeCpu, fadeWall;
+                {
+                    for (int i = 0; i < 5; i++) r.RenderFrame(0.5, 1.0, 0);
+                    TimeSpan f0 = proc.TotalProcessorTime;
+                    Stopwatch fw = Stopwatch.StartNew();
+                    int ff = 120;
+                    using (Bitmap tmpKeep2 = new Bitmap(r.screenW, r.screenH, PixelFormat.Format32bppArgb))
+                    using (Graphics tgKeep2 = Graphics.FromImage(tmpKeep2))
+                    for (int i = 0; i < ff; i++)
+                    {
+                        Bitmap fb = r.RenderFrame((i % 100) / 100.0 * 0.98 + 0.01, 1.0, 0);
+                        Renderer.Present(tgKeep2, fb);
+                    }
+                    fw.Stop();
+                    TimeSpan f1 = proc.TotalProcessorTime;
+                    fadeCpu = (f1 - f0).TotalMilliseconds / ff;
+                    fadeWall = fw.Elapsed.TotalMilliseconds / ff;
+                    log.AppendLine("fade frame (crossfade + present copy): cpu " + fadeCpu.ToString("F2", CultureInfo.InvariantCulture) + " ms, wall " + fadeWall.ToString("F2", CultureInfo.InvariantCulture) + " ms");
+                    f0 = proc.TotalProcessorTime;
+                    fw = Stopwatch.StartNew();
+                    for (int i = 0; i < ff; i++) r.RenderExit(bf, 0.5, r.fadeBuf);
+                    fw.Stop();
+                    f1 = proc.TotalProcessorTime;
+                    log.AppendLine("exit fade frame (blend only): cpu " + ((f1 - f0).TotalMilliseconds / ff).ToString("F2", CultureInfo.InvariantCulture) + " ms, wall " + (fw.Elapsed.TotalMilliseconds / ff).ToString("F2", CultureInfo.InvariantCulture) + " ms");
+                }
                 log.AppendLine("working set MB: " + (proc.WorkingSet64 / 1048576));
             }
             File.WriteAllText(Path.Combine(outDir, "render-log.txt"), log.ToString());
