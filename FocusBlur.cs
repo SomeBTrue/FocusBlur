@@ -26,6 +26,14 @@ namespace FocusBlur
             // Hidden off-screen modes: never create a window.
             //   /render <outdir> [desktop.png]   preview frames (intro, hold, simulated exit) + CPU timing
             //   /simulate <outdir> [desktop.png] 20-minute exposure-uniformity simulation (two 10-min windows)
+            if (arg == "/presenttest" || arg == "-presenttest")
+            {
+                string outDir = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "FocusBlurPresent");
+                string desktop = args.Length > 2 ? args[2] : null;
+                try { Directory.CreateDirectory(outDir); Offscreen.PresentTest(outDir, desktop); }
+                catch (Exception ex) { try { File.WriteAllText(Path.Combine(outDir, "error.txt"), ex.ToString()); } catch { } }
+                return;
+            }
             if (arg == "/render" || arg == "-render" || arg == "/simulate" || arg == "-simulate")
             {
                 string outDir = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "FocusBlurRender");
@@ -773,17 +781,219 @@ namespace FocusBlur
         }
     }
 
+
+    // Presents finished frames straight to a window DC with GDI BitBlt from a 32bpp top-down DIB
+    // section. No GDI+ DrawImage, no WM_PAINT, no pixel-format conversion.
+    sealed class DibPresenter : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr hdcDest, int x, int y, int w, int h, IntPtr hdcSrc, int sx, int sy, int rop);
+        [DllImport("gdi32.dll")] static extern bool SetDIBitsToDevice(IntPtr hdc, int xDest, int yDest, uint w, uint h, int xSrc, int ySrc, uint startScan, uint scanLines, IntPtr bits, ref BITMAPINFOHEADER bmi, uint usage);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("user32.dll")] static extern bool ValidateRect(IntPtr hwnd, IntPtr rect);
+        const int SRCCOPY = 0x00CC0020;
+
+        readonly int w, h;
+        IntPtr dib, bits, memDC, oldObj;
+        BITMAPINFOHEADER bmi;
+
+        public IntPtr Bits { get { return bits; } }
+        public int Width { get { return w; } }
+        public int Height { get { return h; } }
+
+        public DibPresenter(int width, int height)
+        {
+            w = width; h = height;
+            bmi = new BITMAPINFOHEADER();
+            bmi.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+            bmi.biWidth = w;
+            bmi.biHeight = -h; // top-down, same row order as GDI+ bitmaps
+            bmi.biPlanes = 1;
+            bmi.biBitCount = 32;
+            bmi.biCompression = 0;
+            dib = CreateDIBSection(IntPtr.Zero, ref bmi, 0, out bits, IntPtr.Zero, 0);
+            memDC = CreateCompatibleDC(IntPtr.Zero);
+            oldObj = SelectObject(memDC, dib);
+        }
+
+        // Copy a 32bpp GDI+ bitmap (screen-sized) into the DIB.
+        public void Upload(Bitmap bmp)
+        {
+            BitmapData d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int rowBytes = w * 4;
+            if (d.Stride == rowBytes)
+            {
+                CopyMemory(bits, d.Scan0, (UIntPtr)(long)(rowBytes * h));
+            }
+            else
+            {
+                for (int y = 0; y < h; y++)
+                    CopyMemory(IntPtr.Add(bits, y * rowBytes), IntPtr.Add(d.Scan0, y * d.Stride), (UIntPtr)rowBytes);
+            }
+            bmp.UnlockBits(d);
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")]
+        static extern void CopyMemory(IntPtr dest, IntPtr src, UIntPtr count);
+
+        [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint start, uint lines, IntPtr bits, ref BITMAPINFOHEADER bmi, uint usage);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int w, int h);
+
+        // Force the blit to complete and read back one pixel from the destination (defeats lazy/no-op paths).
+        public int ReadBackPixel(IntPtr hdc, int x, int y)
+        {
+            BITMAPINFOHEADER b = bmi;
+            b.biHeight = -1;
+            b.biWidth = 1;
+            IntPtr buf = Marshal.AllocHGlobal(4);
+            // copy 1x1 into a tiny DIB via BitBlt then GetDIBits
+            IntPtr oneBits;
+            IntPtr one = CreateDIBSection(IntPtr.Zero, ref b, 0, out oneBits, IntPtr.Zero, 0);
+            IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+            IntPtr old = SelectObject(dc, one);
+            BitBlt(dc, 0, 0, 1, 1, hdc, x, y, SRCCOPY);
+            int v = Marshal.ReadInt32(oneBits);
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            DeleteObject(one);
+            Marshal.FreeHGlobal(buf);
+            return v;
+        }
+
+        [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr hdc, int x, int y);
+
+        public bool Blit(IntPtr hdc)
+        {
+            return BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+        }
+
+        // Present to a window: upload + BitBlt, and mark the window validated so WM_PAINT doesn't repaint over it.
+        public void PresentToWindow(IntPtr hwnd, Bitmap bmp)
+        {
+            Upload(bmp);
+            IntPtr hdc = GetDC(hwnd);
+            Blit(hdc);
+            ReleaseDC(hwnd, hdc);
+            ValidateRect(hwnd, IntPtr.Zero);
+        }
+
+        public void Dispose()
+        {
+            if (memDC != IntPtr.Zero)
+            {
+                SelectObject(memDC, oldObj);
+                DeleteDC(memDC);
+                memDC = IntPtr.Zero;
+            }
+            if (dib != IntPtr.Zero) { DeleteObject(dib); dib = IntPtr.Zero; }
+        }
+    }
+
+    // Live performance log written during a real /s run.
+    sealed class LivePerf
+    {
+        readonly string path;
+        readonly StringBuilder buf = new StringBuilder();
+        string phase = "";
+        double phaseStart;
+        int frames;
+        double sumRender, sumPresent, worst;
+        double secStart;
+        int secFrames;
+        double secRender, secPresent, secWorst;
+        readonly Stopwatch clock;
+
+        public LivePerf(string path, Stopwatch clock)
+        {
+            this.path = path;
+            this.clock = clock;
+            buf.AppendLine("FocusBlur live perf log, started " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+        }
+
+        public void BeginPhase(string name)
+        {
+            if (phase.Length > 0) FlushSecond(true);
+            if (phase.Length > 0) EndPhase();
+            phase = name;
+            phaseStart = clock.Elapsed.TotalSeconds;
+            frames = 0; sumRender = 0; sumPresent = 0; worst = 0;
+            secStart = phaseStart; secFrames = 0; secRender = 0; secPresent = 0; secWorst = 0;
+            buf.AppendLine("== " + name);
+        }
+
+        public void Frame(double renderMs, double presentMs, double frameMs)
+        {
+            frames++; sumRender += renderMs; sumPresent += presentMs; worst = Math.Max(worst, frameMs);
+            secFrames++; secRender += renderMs; secPresent += presentMs; secWorst = Math.Max(secWorst, frameMs);
+            double now = clock.Elapsed.TotalSeconds;
+            if (now - secStart >= 1.0) FlushSecond(false);
+        }
+
+        void FlushSecond(bool force)
+        {
+            if (secFrames == 0) { secStart = clock.Elapsed.TotalSeconds; return; }
+            double now = clock.Elapsed.TotalSeconds;
+            double span = Math.Max(1e-6, now - secStart);
+            buf.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                "  t={0,6:F2}s fps={1,5:F1} render={2,5:F2}ms present={3,5:F2}ms worstFrame={4,5:F2}ms frames={5}",
+                secStart - phaseStart, secFrames / span, secRender / secFrames, secPresent / secFrames, secWorst, secFrames));
+            secStart = now; secFrames = 0; secRender = 0; secPresent = 0; secWorst = 0;
+        }
+
+        void EndPhase()
+        {
+            double span = Math.Max(1e-6, clock.Elapsed.TotalSeconds - phaseStart);
+            if (frames > 0)
+                buf.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                    "  summary {0}: {1} frames in {2:F2}s, avg fps {3:F1}, avg render {4:F2} ms, avg present {5:F2} ms, worst frame {6:F2} ms",
+                    phase, frames, span, frames / span, sumRender / frames, sumPresent / frames, worst));
+        }
+
+        public void Finish(string note)
+        {
+            if (phase.Length > 0) { FlushSecond(true); EndPhase(); }
+            buf.AppendLine(note);
+            try { File.WriteAllText(path, buf.ToString()); } catch { }
+        }
+    }
+
     sealed class BlurForm : Form
     {
         const int MoveThreshold = 12;
         const double IntroSeconds = Renderer.IntroSeconds;
         const double ExitSeconds = Renderer.ExitSeconds;
+        const string PerfLogPath = @"C:\Users\true\Documents\FocusBlur\live-perf.log";
 
         [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint p);
         [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint p);
-        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
         Renderer renderer;
+        DibPresenter presenter;
+        LivePerf perf;
         readonly Stopwatch clock = Stopwatch.StartNew();
         Point mouseStart;
         bool mouseArmed;
@@ -798,6 +1008,7 @@ namespace FocusBlur
         Bitmap exitSource;
         Bitmap exitTarget;
         Bitmap presented;
+        string perfPhase = "";
 
         public BlurForm()
         {
@@ -806,9 +1017,8 @@ namespace FocusBlur
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
             BackColor = Color.Black;
-            // presented is already a complete off-screen backbuffer, so avoid WinForms double-copying it.
             DoubleBuffered = false;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+            SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
             KeyPreview = true;
             Cursor.Hide();
 
@@ -821,6 +1031,18 @@ namespace FocusBlur
             renderer.PrepareStills();
             presented = renderer.sharpScreen;
             lastShown = presented;
+            presenter = new DibPresenter(renderer.screenW, renderer.screenH);
+            perf = new LivePerf(PerfLogPath, clock);
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle &= ~0x00080000; // no WS_EX_LAYERED
+                return cp;
+            }
         }
 
         protected override void OnShown(EventArgs e)
@@ -830,12 +1052,43 @@ namespace FocusBlur
             mouseArmed = true;
             progress = 0;
             Activate();
-            Invalidate();
-            Update(); // paint the sharp desktop immediately
+            RECT rc;
+            GetClientRect(Handle, out rc);
+            int ex = GetWindowLong(Handle, -20);
+            presenter.PresentToWindow(Handle, presented); // sharp desktop immediately, no black flash
             introStartT = clock.Elapsed.TotalSeconds;
+            perf.BeginPhase("start fade");
+            perfPhase = "start fade";
             timeBeginPeriod(1);
             try { RunLoop(); }
-            finally { timeEndPeriod(1); }
+            finally
+            {
+                timeEndPeriod(1);
+                perf.Finish(string.Format(CultureInfo.InvariantCulture,
+                    "window client {0}x{1}, screen {2}x{3}, exStyle 0x{4:X}, layered={5}",
+                    rc.Right - rc.Left, rc.Bottom - rc.Top, renderer.screenW, renderer.screenH, ex, (ex & 0x00080000) != 0));
+            }
+        }
+
+        void SetPhase(string p)
+        {
+            if (perfPhase == p) return;
+            perfPhase = p;
+            perf.BeginPhase(p);
+        }
+
+        void Present(Bitmap bmp, out double presentMs, out double uploadMs)
+        {
+            long a = Stopwatch.GetTimestamp();
+            presenter.Upload(bmp);
+            long b = Stopwatch.GetTimestamp();
+            IntPtr hdc = DibPresenter.GetDC(Handle);
+            presenter.Blit(hdc);
+            DibPresenter.ReleaseDC(Handle, hdc);
+            long c = Stopwatch.GetTimestamp();
+            double f = 1000.0 / Stopwatch.Frequency;
+            uploadMs = (b - a) * f;
+            presentMs = (c - b) * f;
         }
 
         void RunLoop()
@@ -848,7 +1101,6 @@ namespace FocusBlur
                 double now = clock.Elapsed.TotalSeconds;
                 Bitmap next;
                 bool fading;
-                bool mustPaint = true;
 
                 if (!closingAnim)
                 {
@@ -859,40 +1111,37 @@ namespace FocusBlur
                     if (holdStartT >= 0) driftAmount = Math.Min(1.0, (now - holdStartT) / 3.0);
                     next = renderer.RenderFrame(progress, el, driftAmount);
                     fading = progress < 1.0;
-                    if (progress <= 0.001 && ReferenceEquals(next, presented)) mustPaint = false;
+                    SetPhase(fading ? "start fade" : "hold");
                 }
                 else
                 {
                     double tt = Math.Min(1.0, (now - exitStartT) / exitDuration);
                     double exitAlpha = 1.0 - tt;
+                    SetPhase("exit fade");
                     if (tt >= 1.0)
                     {
-                        presented = renderer.sharpScreen;
-                        Invalidate();
-                        Update();
+                        double pm, um;
+                        Present(renderer.sharpScreen, out pm, out um);
                         Finish();
                         break;
                     }
                     next = renderer.RenderExit(exitSource, exitAlpha, exitTarget);
                     fading = true;
                 }
-
-                if (mustPaint)
-                {
-                    presented = next;
-                    Invalidate();
-                    Update();
-                }
+                long rendered = Stopwatch.GetTimestamp();
+                presented = next;
+                double presentMs, uploadMs;
+                Present(presented, out presentMs, out uploadMs);
                 lastShown = presented;
+                long done = Stopwatch.GetTimestamp();
+                double freq = Stopwatch.Frequency;
+                double renderMs = (rendered - frameStart) * 1000.0 / freq; // includes DoEvents
+                perf.Frame(renderMs, presentMs + uploadMs, (done - frameStart) * 1000.0 / freq);
 
                 double target = fading ? 1.0 / 120.0 : 1.0 / 60.0;
-                if (fading)
-                {
-                    try { DwmFlush(); } catch { }
-                }
                 while (true)
                 {
-                    double spent = (Stopwatch.GetTimestamp() - frameStart) / (double)Stopwatch.Frequency;
+                    double spent = (Stopwatch.GetTimestamp() - frameStart) / (double)freq;
                     if (spent >= target) break;
                     if (target - spent > 0.002) System.Threading.Thread.Sleep(1);
                     else System.Threading.Thread.SpinWait(50);
@@ -935,12 +1184,14 @@ namespace FocusBlur
             base.OnFormClosing(e);
         }
 
+        // Only used if the window is invalidated by the system; the render loop presents directly.
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            if (renderer == null || presented == null) { g.Clear(Color.Black); return; }
-            g.CompositingMode = CompositingMode.SourceCopy;
-            g.DrawImageUnscaled(presented, 0, 0);
+            if (presenter == null || presented == null) return;
+            presenter.Upload(presented);
+            IntPtr hdc = e.Graphics.GetHdc();
+            presenter.Blit(hdc);
+            e.Graphics.ReleaseHdc(hdc);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -969,6 +1220,7 @@ namespace FocusBlur
         {
             finished = true;
             Cursor.Show();
+            if (presenter != null) presenter.Dispose();
             if (renderer != null) renderer.Dispose();
             base.OnFormClosed(e);
         }
@@ -1021,6 +1273,142 @@ namespace FocusBlur
                     n++;
                 }
             return sum / n;
+        }
+
+
+        // Measures the real present path without showing anything: creates a hidden popup window
+        // positioned far off the virtual screen, renders frames, and presents them with the same
+        // DIB upload + BitBlt-to-window-DC calls the live screensaver uses. Also times the old
+        // GDI+ DrawImage path to the same hidden window for comparison.
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateWindowExW(int exStyle, string cls, string title, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+        [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+
+        public static void PresentTest(string outDir, string desktop)
+        {
+            StringBuilder log = new StringBuilder();
+            using (Bitmap shot = LoadDesktop(desktop, log))
+            using (Renderer r = new Renderer(shot))
+            using (DibPresenter pres = new DibPresenter(shot.Width, shot.Height))
+            {
+                r.PrepareStills();
+                int W = shot.Width, H = shot.Height;
+                // WS_POPUP, not visible, far off-screen
+                IntPtr hwnd = CreateWindowExW(0x08000000 | 0x00000080, "STATIC", "", unchecked((int)0x90000000), -32000, -32000, W, H, IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+                log.AppendLine("hidden window hwnd=" + hwnd + " visible=" + (hwnd != IntPtr.Zero && IsWindowVisible(hwnd)) + " size " + W + "x" + H);
+                if (hwnd == IntPtr.Zero) { File.WriteAllText(Path.Combine(outDir, "presenttest-log.txt"), log.ToString() + "CreateWindow failed\n"); return; }
+                try
+                {
+                    double f = 1000.0 / Stopwatch.Frequency;
+                    Process proc = Process.GetCurrentProcess();
+                    // warm up
+                    for (int i = 0; i < 5; i++) { Bitmap b = r.RenderFrame(1.0, 10 + i * 0.016, 1.0); pres.PresentToWindow(hwnd, b); }
+
+                    int n = 120;
+                    // hold frames: render + DIB present
+                    double up = 0, bl = 0, rd = 0;
+                    TimeSpan c0 = proc.TotalProcessorTime;
+                    Stopwatch sw = Stopwatch.StartNew();
+                    for (int i = 0; i < n; i++)
+                    {
+                        long a = Stopwatch.GetTimestamp();
+                        Bitmap b = r.RenderFrame(1.0, 20 + i / 60.0, 1.0);
+                        long b1 = Stopwatch.GetTimestamp();
+                        pres.Upload(b);
+                        long b2 = Stopwatch.GetTimestamp();
+                        IntPtr hdc = DibPresenter.GetDC(hwnd);
+                        pres.Blit(hdc);
+                        DibPresenter.ReleaseDC(hwnd, hdc);
+                        long b3 = Stopwatch.GetTimestamp();
+                        rd += (b1 - a) * f; up += (b2 - b1) * f; bl += (b3 - b2) * f;
+                    }
+                    sw.Stop();
+                    TimeSpan c1 = proc.TotalProcessorTime;
+                    log.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                        "hold + DIB BitBlt present: render {0:F2} ms, upload to DIB {1:F2} ms, BitBlt to hidden window DC {2:F2} ms, total {3:F2} ms/frame (wall), cpu {4:F2} ms/frame",
+                        rd / n, up / n, bl / n, sw.Elapsed.TotalMilliseconds / n, (c1 - c0).TotalMilliseconds / n));
+
+                    // fade frames: render + DIB present
+                    up = bl = rd = 0;
+                    sw = Stopwatch.StartNew();
+                    for (int i = 0; i < n; i++)
+                    {
+                        long a = Stopwatch.GetTimestamp();
+                        Bitmap b = r.RenderFrame(0.05 + 0.9 * ((i % 50) / 50.0), 1.0, 0);
+                        long b1 = Stopwatch.GetTimestamp();
+                        pres.Upload(b);
+                        long b2 = Stopwatch.GetTimestamp();
+                        IntPtr hdc = DibPresenter.GetDC(hwnd);
+                        pres.Blit(hdc);
+                        DibPresenter.ReleaseDC(hwnd, hdc);
+                        long b3 = Stopwatch.GetTimestamp();
+                        rd += (b1 - a) * f; up += (b2 - b1) * f; bl += (b3 - b2) * f;
+                    }
+                    sw.Stop();
+                    log.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                        "fade + DIB BitBlt present: render {0:F2} ms, upload {1:F2} ms, BitBlt {2:F2} ms, total {3:F2} ms/frame",
+                        rd / n, up / n, bl / n, sw.Elapsed.TotalMilliseconds / n));
+
+                    // old path: GDI+ DrawImage to the hidden window via Graphics.FromHwnd
+                    double gp = 0;
+                    sw = Stopwatch.StartNew();
+                    for (int i = 0; i < n; i++)
+                    {
+                        Bitmap b = r.RenderFrame(1.0, 20 + i / 60.0, 1.0);
+                        long a = Stopwatch.GetTimestamp();
+                        using (Graphics g = Graphics.FromHwnd(hwnd))
+                        {
+                            g.CompositingMode = CompositingMode.SourceCopy;
+                            g.DrawImageUnscaled(b, 0, 0);
+                        }
+                        gp += (Stopwatch.GetTimestamp() - a) * f;
+                    }
+                    sw.Stop();
+                    log.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                        "old path: GDI+ DrawImageUnscaled to hidden window DC {0:F2} ms/present", gp / n));
+
+                    // verify the hidden-window blit actually landed: compare a pixel of the window with the DIB
+                    Bitmap chk = r.RenderFrame(1.0, 33.0, 1.0);
+                    pres.PresentToWindow(hwnd, chk);
+                    IntPtr whdc = DibPresenter.GetDC(hwnd);
+                    int wpix = pres.ReadBackPixel(whdc, 1234, 555);
+                    DibPresenter.ReleaseDC(hwnd, whdc);
+                    int spix = chk.GetPixel(1234, 555).ToArgb() & 0xFFFFFF;
+                    int gpix = (int)DibPresenter.GetPixel(whdc, 1234, 555);
+                    log.AppendLine("GetPixel on window DC: 0x" + gpix.ToString("X6"));
+                    int blitRet = 0;
+                    { pres.Upload(chk); IntPtr hh = DibPresenter.GetDC(hwnd); blitRet = pres.Blit(hh) ? 1 : 0; DibPresenter.ReleaseDC(hwnd, hh); }
+                    log.AppendLine("BitBlt return " + blitRet + " lasterr " + Marshal.GetLastWin32Error());
+                    log.AppendLine("verify hidden window pixel (1234,555): window 0x" + (wpix & 0xFFFFFF).ToString("X6") + " source 0x" + spix.ToString("X6") + ((wpix & 0xFFFFFF) == spix ? " MATCH" : " MISMATCH"));
+
+                    // memory DC destination (compatible bitmap), for comparison
+                    IntPtr sdc = DibPresenter.GetDC(IntPtr.Zero);
+                    IntPtr mem = DibPresenter.CreateCompatibleDC(sdc);
+                    IntPtr cbmp = DibPresenter.CreateCompatibleBitmap(sdc, W, H);
+                    IntPtr oldc = DibPresenter.SelectObject(mem, cbmp);
+                    double mb = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        long a = Stopwatch.GetTimestamp();
+                        pres.Blit(mem);
+                        mb += (Stopwatch.GetTimestamp() - a) * f;
+                    }
+                    int mpix = pres.ReadBackPixel(mem, 1234, 555);
+                    log.AppendLine(string.Format(CultureInfo.InvariantCulture, "BitBlt DIB -> memory DC (compatible bitmap) {0:F2} ms/blit, pixel 0x{1:X6}", mb / n, mpix & 0xFFFFFF));
+                    DibPresenter.SelectObject(mem, oldc);
+                    DibPresenter.DeleteObject(cbmp);
+                    DibPresenter.DeleteDC(mem);
+                    DibPresenter.ReleaseDC(IntPtr.Zero, sdc);
+                    // WM_PAINT-style path: Invalidate + Update on the hidden window is not meaningful without a paint handler here.
+                }
+                finally
+                {
+                    DestroyWindow(hwnd);
+                }
+            }
+            File.WriteAllText(Path.Combine(outDir, "presenttest-log.txt"), log.ToString());
         }
 
         public static void Render(string outDir, string desktop)
