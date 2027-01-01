@@ -1,6 +1,6 @@
 # FocusBlur
 
-FocusBlur is a Windows screensaver that places a frosted-glass (Acrylic-style) blur over the desktop and dims it to 20%. Behind the glass, rainbow teardrop rain falls while its colors scroll from left to right.
+FocusBlur is a Windows screensaver that places a dark frosted-glass (Acrylic-style) blur over the desktop and dims it to 20%. Behind the glass, thin continuous rainbow rain streaks fall softly while their colors scroll from left to right.
 
 ![FocusBlur preview](docs/preview.png)
 
@@ -9,6 +9,14 @@ FocusBlur is a Windows screensaver that places a frosted-glass (Acrylic-style) b
 - **Reduced OLED burn-in risk:** every column receives the same set of drops in each 10-minute window, with the order and timing shuffled per column. The hue and drift complete whole cycles in each window to spread wear evenly.
 
 FocusBlur was made for a 5120x1440 QD-OLED. The code adapts to the size of the captured desktop and covers all connected monitors, so it can run at other resolutions. Drop size, spacing, and speed are defined in fixed pixels and are not scaled to the screen.
+
+## What's new in v7
+
+- **Dark frosted glass:** restores v3's dark frosted glass, using a single `BoxBlur(2, 3)` at 1/4 resolution (about 9.8 px blur) with the desktop dimmed to 20%.
+- **Streak rain:** brings back the thin continuous streak drops of glass1, made denser with `RainStrength` 0.85 and rendered softly behind the glass.
+- **Rendering and transitions:** keeps smooth sub-pixel motion at a target of 60 fps, GDI BitBlt presentation from a DIB, the 1.8-second fade-in, and the 0.7-second fade-out.
+- **Even wear:** in the exposure simulation, every color channel stays within about 1.8% across columns per 10 minutes.
+- **Build:** the build command is unchanged.
 
 ## Build
 
@@ -63,4 +71,5 @@ The Git commits follow the development order. Older versions are also saved in [
 | [glass3](history/FocusBlur_glass3.cs) | Switched to larger square raindrops and cyclic drift across the screen. |
 | [glass4](history/FocusBlur_glass4.cs) | Added smooth sub-pixel motion and tapered raindrop trails. |
 | [glass5](history/FocusBlur_glass5.cs) | Added direct GDI presentation from a DIB and live performance logging. |
-| v6 (current) | Current [FocusBlur.cs](FocusBlur.cs), with continuous teardrop-shaped rain and an adjusted hue cycle. |
+| [v6](history/FocusBlur_glass6.cs) | Added continuous teardrop-shaped rain and an adjusted hue cycle. |
+| v7 (current) | Current [FocusBlur.cs](FocusBlur.cs), with v3 dark frosted glass and denser thin streak rain behind the glass. |

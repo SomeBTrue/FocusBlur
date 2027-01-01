@@ -89,19 +89,17 @@ namespace FocusBlur
 
         readonly int sw, sh, cols, rows;
         public int PadSmall;
-        readonly int colStep;   // small pixels between columns (8 = 32 screen px)
-        readonly int cellH;     // small pixels per trail step (8 = 32 screen px)
-        readonly int sqW;       // square width in small px (5 = 20 screen px, leaving 3 = 12 px gap)
-        readonly int sqH;       // square height in small px (5 = 20 screen px, leaving 3 = 12 px gap)
+        readonly int colStep;   // small pixels between columns (4 = 16 screen px, matching glass1 density)
+        readonly int cellH;     // small pixels per trail step (4 = 16 screen px)
         readonly byte[] buf;    // BGRA small buffer
         readonly int stride;
         readonly int colOffset; // columns start this many columns left of visible area (pad coverage)
         readonly int colsVisible;
 
         // Drop variants: speed (cells/s), trail (cells), brightness.
-        // Scaled to 32 px cells so physical speed (~112-272 px/s) and trail length (~160-416 px) match.
-        static readonly double[] VarSpeed = { 3.5, 4.5, 5.5, 6.5, 7.5, 8.5 };
-        static readonly int[] VarTrail = { 5, 11, 7, 13, 9, 6 };
+        // 16 px cells (4 small px at Scale=4): physical speed 112-272 px/s, trail 160-416 px (matching glass1).
+        static readonly double[] VarSpeed = { 7.0, 9.0, 11.0, 13.0, 15.0, 17.0 };
+        static readonly int[] VarTrail = { 10, 22, 14, 26, 18, 12 };
         static readonly double[] VarBright = { 1.0, 0.85, 1.0, 0.9, 0.95, 1.0 };
         static readonly int Variants = 6;
 
@@ -118,10 +116,8 @@ namespace FocusBlur
             sh = Math.Max(1, screenH / Scale) + PadSmall * 2;
             stride = sw * 4;
             buf = new byte[stride * sh];
-            colStep = 8; // 32 px on screen
-            cellH = 8;   // 32 px on screen
-            sqW = 5;     // 20 px square, 12 px horizontal gap
-            sqH = 5;     // 20 px square, 12 px vertical gap
+            colStep = 4; // 16 px on screen (matching glass1 density)
+            cellH = 4;   // 16 px on screen
             rows = (sh - PadSmall * 2) / cellH + 1;
             colsVisible = (sw - PadSmall * 2) / colStep + 1;
             colOffset = PadSmall / colStep + 1;
@@ -277,7 +273,7 @@ namespace FocusBlur
 
         double Duration(int v)
         {
-            int padRows = 2;
+            int padRows = 4;
             return (rows + 2 * padRows + 2 * VarTrail[v] + 2) / VarSpeed[v];
         }
 
@@ -296,18 +292,17 @@ namespace FocusBlur
         // Raindrop shape: head square (i = 0, bottom) is brighter, slightly larger and a little
         // elongated; trail squares above it taper in size and fade with distance from the head.
         // Squares are taller than before so the gaps are small and the trail reads as one falling drop.
-        public const double CellPitch = 8.0;
+        public const double CellPitch = 4.0;
         public readonly List<double> HeadLog = new List<double>();
         public int TrackColumn = -1;
 
-        // One continuous raindrop per drop: a rounded, brighter head at the bottom that tapers
-        // smoothly upward into a continuous fading tail. Drawn per small-buffer pixel with
-        // analytic coverage, so the position is continuous (sub-pixel smooth motion).
+        // One continuous thin glowing streak per drop: rounded slightly brighter tip at the bottom
+        // tapering smoothly upward into a fading tail. Drawn with analytic sub-pixel coverage.
         void PlotDrop(double cx, double headY, double tailLen, double bright, double hue)
         {
-            const double headR = 3.3;     // head half-width, small px (~13 px on screen)
-            const double headRy = 3.9;    // head half-height (slightly elongated)
-            const double tailTop = 0.45;  // tail half-width at the very top
+            const double headR = 1.45;    // head half-width in small px (~11.6 screen px wide before glass blur)
+            const double headRy = 2.4;    // head half-height (slightly elongated rounded tip)
+            const double tailTop = 0.30;  // fine tapered tip at top of tail
             double top = headY - tailLen;
             double bottom = headY + headRy;
             int y0 = (int)Math.Floor(top + PadSmall), y1 = (int)Math.Ceiling(bottom + PadSmall);
@@ -320,7 +315,7 @@ namespace FocusBlur
             double ccx = cx + PadSmall;
             for (int yy = y0; yy < y1; yy++)
             {
-                double py = yy + 0.5 - PadSmall; // content coords
+                double py = yy + 0.5 - PadSmall;
                 double hw, inten, vcov = 1.0;
                 if (py >= headY)
                 {
@@ -328,7 +323,6 @@ namespace FocusBlur
                     if (dy >= 1.0) continue;
                     hw = headR * Math.Sqrt(1.0 - dy * dy);
                     inten = 1.0;
-                    // antialias bottom tip vertically
                     double distBottom = bottom - py;
                     if (distBottom < 1.0) vcov = Math.Max(0.0, distBottom);
                 }
@@ -336,8 +330,8 @@ namespace FocusBlur
                 {
                     double u = (headY - py) / tailLen; // 0 at head -> 1 at tail tip
                     if (u >= 1.0) continue;
-                    hw = tailTop + (headR - tailTop) * Math.Pow(1.0 - u, 0.75);
-                    inten = Math.Pow(1.0 - u, 1.25) * 0.9;
+                    hw = tailTop + (headR - tailTop) * Math.Pow(1.0 - u, 0.65);
+                    inten = Math.Pow(1.0 - u, 1.25) * 0.85;
                     double distTop = py - top;
                     if (distTop < 1.0) vcov = Math.Max(0.0, distTop);
                 }
@@ -346,16 +340,14 @@ namespace FocusBlur
                 Hsv(hue, Math.Min(1.0, inten * 1.05) * bright, out r, out g, out b);
                 if (py >= headY - headRy * 0.9)
                 {
-                    // brighter head
                     double k = 1.0 - Math.Min(1.0, Math.Abs(py - headY) / (headRy * 1.2));
-                    r = Math.Min(255, r + (int)(70 * k)); g = Math.Min(255, g + (int)(70 * k)); b = Math.Min(255, b + (int)(70 * k));
+                    r = Math.Min(255, r + (int)(45 * k)); g = Math.Min(255, g + (int)(45 * k)); b = Math.Min(255, b + (int)(45 * k));
                 }
                 int o = yy * stride + x0 * 4;
                 for (int xx = x0; xx < x1; xx++, o += 4)
                 {
                     double px = xx + 0.5;
                     double d = Math.Abs(px - ccx);
-                    // horizontal coverage with ~1 px soft edge
                     double cov = hw + 0.5 - d;
                     if (cov <= 0) continue;
                     if (cov > 1.0) cov = 1.0;
@@ -373,7 +365,7 @@ namespace FocusBlur
         {
             Array.Clear(buf, 0, buf.Length);
             double shift = t * (HueCyclesPerWindow / BalanceWindow);
-            int padRows = 2;
+            int padRows = 4;
             HeadLog.Clear();
             for (int c = 0; c < cols; c++)
             {
@@ -411,7 +403,7 @@ namespace FocusBlur
         public const int Pad = 96;
         public const double IntroSeconds = 1.8;
         public const double ExitSeconds = 0.7;
-        public const float RainStrength = 0.95f;
+        public const float RainStrength = 0.85f;
 
         // Frosted-glass tuning
         const float Saturation = 1.35f;
@@ -468,7 +460,7 @@ namespace FocusBlur
                     Marshal.Copy(IntPtr.Add(sd.Scan0, y * sd.Stride), deskCache, y * smallStride, smallStride);
                 smallDesk.UnlockBits(sd);
             }
-            BoxBlurBytes(deskCache, blurTmp, smallW, smallH, smallStride, 2, 2);
+            // Desktop and rain are blurred together in BuildGlassComposite with BoxBlur(2, 3) (sigma ~9.8 px, matching v3).
             // Pre-dim desktop bytes to 20%
             for (int i = 0; i < deskCache.Length; i += 4)
             {
@@ -575,9 +567,9 @@ namespace FocusBlur
                 }
             });
 
-            // Radius 1 x 3 passes at 1/4 res = ~5.7 px sigma on screen:
-            // softens square corners into rounded squares while keeping gaps clearly visible.
-            BoxBlurBytes(comp, blurTmp, w, h, st, 1, 3);
+            // Radius 2 x 3 passes at 1/4 res = ~9.8 px sigma on screen (exact same desktop blur variance as v3,
+            // and places the thin rain streaks softly behind the frosted glass like glass1).
+            BoxBlurBytes(comp, blurTmp, w, h, st, 2, 3);
             long q2 = Stopwatch.GetTimestamp();
 
             GradeAndGrain(comp, w, h, st);
