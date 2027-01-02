@@ -21,6 +21,7 @@ namespace FocusBlur
         [STAThread]
         static void Main(string[] args)
         {
+            Settings.Load();
             SetProcessDPIAware();
             string arg = args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "/s";
             // Hidden off-screen modes: never create a window.
@@ -52,7 +53,15 @@ namespace FocusBlur
             }
             if (arg.StartsWith("/c") || arg.StartsWith("-c"))
             {
-                MessageBox.Show("Focus Blur: no settings", "Focus Blur");
+                string setup = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "FocusBlurSetup.exe");
+                if (!File.Exists(setup))
+                    setup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FocusBlur\\FocusBlurSetup.exe");
+                if (File.Exists(setup))
+                {
+                    try { Process.Start(setup); return; }
+                    catch { }
+                }
+                MessageBox.Show("Focus Blur: install FocusBlurSetup.exe to change settings", "Focus Blur");
                 return;
             }
             if (arg.StartsWith("/p") || arg.StartsWith("-p"))
@@ -82,7 +91,7 @@ namespace FocusBlur
         public const int Scale = 4;
         public const int PadPx = 96;
         public const double BalanceWindow = 600.0;  // seconds
-        const int Slots = 60;                        // drops per column per window (one slot = 10 s)
+        readonly int Slots;                          // drops per column per window (configurable density)
         const double HueCyclesPerWindow = 121.0;      // ~0.20 hue/s, 121 whole cycles per 10 min (decorrelates hue from the 10 s slots)
         const double HueOffset = 0.78;               // left edge starts purple
         const int Seed = 0x5EED;
@@ -111,6 +120,7 @@ namespace FocusBlur
 
         public SquareRain(int screenW, int screenH)
         {
+            Slots = Math.Max(1, (int)Math.Round(60.0 * Settings.RainDensity / 100.0));
             PadSmall = Math.Max(4, PadPx / Scale);
             sw = Math.Max(1, screenW / Scale) + PadSmall * 2;
             sh = Math.Max(1, screenH / Scale) + PadSmall * 2;
@@ -337,11 +347,34 @@ namespace FocusBlur
                 }
                 if (inten < 0.015) continue;
                 int r, g, b;
-                Hsv(hue, Math.Min(1.0, inten * 1.05) * bright, out r, out g, out b);
+                double dropValue = Math.Min(1.0, inten * 1.05) * bright;
+                if (Settings.ColorMode == "single")
+                {
+                    r = (int)Math.Round(Settings.RainR * dropValue);
+                    g = (int)Math.Round(Settings.RainG * dropValue);
+                    b = (int)Math.Round(Settings.RainB * dropValue);
+                }
+                else if (Settings.ColorMode == "grayscale")
+                {
+                    r = g = b = (int)Math.Round(255.0 * dropValue);
+                }
+                else
+                {
+                    Hsv(hue, dropValue, out r, out g, out b);
+                }
                 if (py >= headY - headRy * 0.9)
                 {
                     double k = 1.0 - Math.Min(1.0, Math.Abs(py - headY) / (headRy * 1.2));
-                    r = Math.Min(255, r + (int)(45 * k)); g = Math.Min(255, g + (int)(45 * k)); b = Math.Min(255, b + (int)(45 * k));
+                    if (Settings.ColorMode == "single")
+                    {
+                        r = Math.Min(255, r + (int)(45 * k * Settings.RainR / 255.0));
+                        g = Math.Min(255, g + (int)(45 * k * Settings.RainG / 255.0));
+                        b = Math.Min(255, b + (int)(45 * k * Settings.RainB / 255.0));
+                    }
+                    else
+                    {
+                        r = Math.Min(255, r + (int)(45 * k)); g = Math.Min(255, g + (int)(45 * k)); b = Math.Min(255, b + (int)(45 * k));
+                    }
                 }
                 int o = yy * stride + x0 * 4;
                 for (int xx = x0; xx < x1; xx++, o += 4)
@@ -397,13 +430,134 @@ namespace FocusBlur
         }
     }
 
+    static class Settings
+    {
+        public static int Grayscale = 0;
+        public static int BackgroundDim = 90;
+        public static int BlurStrength = 1;
+        public static int BorderEnabled = 1;
+        public static int ShadowWidth = 165;
+        public static int BlackoutTaskbar = 1;
+        public static int RainEnabled = 1;
+        public static int RainIntensity = 85;
+        public static int RainDensity = 100;
+        public static string ColorMode = "rainbow";
+        public static int RainR = 255;
+        public static int RainG = 255;
+        public static int RainB = 255;
+
+        static bool loaded;
+
+        public static double BackgroundKeepFactor
+        {
+            get { return Math.Max(0.0, (100.0 - BackgroundDim) / 10.0); }
+        }
+
+        public static void Load()
+        {
+            if (loaded) return;
+            loaded = true;
+            try
+            {
+                string keyPath = "Software\\FocusBlur";
+                string overrideKey = Environment.GetEnvironmentVariable("FOCUSBLUR_SETTINGS_KEY");
+                if (!string.IsNullOrEmpty(overrideKey)) keyPath = overrideKey;
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(keyPath, false))
+                {
+                    if (key == null) return;
+                    Grayscale = ReadInt(key, "Grayscale", Grayscale, 0, 1);
+                    BackgroundDim = ReadInt(key, "BackgroundDim", BackgroundDim, 0, 100);
+                    BlurStrength = ReadInt(key, "BlurStrength", BlurStrength, 0, 10);
+                    BorderEnabled = ReadInt(key, "BorderEnabled", BorderEnabled, 0, 1);
+                    ShadowWidth = ReadInt(key, "ShadowWidth", ShadowWidth, 0, 600);
+                    BlackoutTaskbar = ReadInt(key, "BlackoutTaskbar", BlackoutTaskbar, 0, 1);
+                    RainEnabled = ReadInt(key, "RainEnabled", RainEnabled, 0, 1);
+                    RainIntensity = ReadInt(key, "RainIntensity", RainIntensity, 0, 100);
+                    RainDensity = ReadInt(key, "RainDensity", RainDensity, 10, 200);
+
+                    string mode = ReadString(key, "ColorMode", ColorMode);
+                    mode = mode.Trim().ToLowerInvariant();
+                    if (mode == "rainbow" || mode == "single" || mode == "grayscale")
+                        ColorMode = mode;
+
+                    int r, g, b;
+                    if (TryParseColor(ReadString(key, "RainColor", "#FFFFFF"), out r, out g, out b))
+                    {
+                        RainR = r;
+                        RainG = g;
+                        RainB = b;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        static int ReadInt(Microsoft.Win32.RegistryKey key, string name, int defaultValue, int min, int max)
+        {
+            try
+            {
+                object v = key.GetValue(name, null);
+                int n;
+                if (v is int)
+                {
+                    n = (int)v;
+                }
+                else if (v is string)
+                {
+                    if (!int.TryParse((string)v, NumberStyles.Integer, CultureInfo.InvariantCulture, out n))
+                        return defaultValue;
+                }
+                else
+                {
+                    return defaultValue;
+                }
+                if (n < min) n = min;
+                if (n > max) n = max;
+                return n;
+            }
+            catch { return defaultValue; }
+        }
+
+        static string ReadString(Microsoft.Win32.RegistryKey key, string name, string defaultValue)
+        {
+            try
+            {
+                object v = key.GetValue(name, null);
+                return v is string ? (string)v : defaultValue;
+            }
+            catch { return defaultValue; }
+        }
+
+        static bool TryParseColor(string text, out int r, out int g, out int b)
+        {
+            r = 255; g = 255; b = 255;
+            if (text == null) return false;
+            text = text.Trim();
+            if (text.Length != 7 || text[0] != '#') return false;
+            int value;
+            if (!int.TryParse(text.Substring(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value))
+                return false;
+            r = (value >> 16) & 255;
+            g = (value >> 8) & 255;
+            b = value & 255;
+            return true;
+        }
+    }
+
     // Shared renderer: builds the frosted-glass frames into bitmaps, with no window.
     sealed class Renderer : IDisposable
     {
         public const int Pad = 96;
         public const double IntroSeconds = 1.8;
         public const double ExitSeconds = 0.7;
-        public const float RainStrength = 0.85f;
+        public static float RainStrength
+        {
+            get
+            {
+                if (Settings.RainEnabled == 0) return 0f;
+                return Settings.RainIntensity == 85 ? 0.85f : Settings.RainIntensity / 100.0f;
+            }
+        }
 
         // Frosted-glass tuning
         const float Saturation = 1.35f;
@@ -411,8 +565,26 @@ namespace FocusBlur
         const float TintR = 0.86f, TintG = 0.90f, TintB = 1.00f;
         const float Luminosity = 0.10f;
         const float LumLevel = 0.55f;
-        const double DeskDim = 0.20;
+        // Background-only settings. Rain always keeps the v7 BoxBlur(2, 3).
+        static int BackgroundBlurRadius { get { return Settings.BlurStrength; } }
+        const int BackgroundBlurPasses = 1;
+        const float ExtraDim = 0.50f;       // additional reduction of the v7 background
+        const float BackgroundKeep = 1f - ExtraDim;
+        const double DeskDim = 0.20 * (1.0 - ExtraDim);
         const int GrainAmount = 1; // static +/-1 level, barely perceptible
+
+        // Optional even black frame around all four edges, as thick as the detected taskbar,
+        // with a smooth shadow inward and rounded inner corners. Applies only to the background;
+        // drops are drawn above it. BorderWidthPx = 0 disables it.
+        public static bool BorderEnabled { get { return Settings.BorderEnabled != 0; } }
+        public static int BorderWidthPx { get { return Settings.ShadowWidth; } }
+        const int FallbackFrameCorePx = 48;
+        byte[] rainLayer;
+        int layerSX, layerSY;
+        public const int BorderCornerRadiusPx = 140;
+        byte[] borderMask;           // 0..255 multiplier for the border band, screen sized
+        int borderBand;              // pixels from each edge covered by the mask
+        int borderLeft, borderTop, borderRight, borderBottom;
 
         public Bitmap sharpScreen;   // sharp desktop at screen size
         public Bitmap glassStill;    // precomputed full glass frame (rain at t = IntroSeconds, no drift)
@@ -438,6 +610,7 @@ namespace FocusBlur
             sharpScreen = new Bitmap(screenW, screenH, PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(sharpScreen))
                 g.DrawImageUnscaled(shot, 0, 0);
+            ApplyGrayscale(sharpScreen);
 
             frame = new Bitmap(screenW, screenH, PixelFormat.Format32bppArgb);
             fadeBuf = new Bitmap(screenW, screenH, PixelFormat.Format32bppArgb);
@@ -448,6 +621,7 @@ namespace FocusBlur
             compBuf = new byte[smallStride * smallH];
             blurTmp = new byte[smallStride * smallH];
             noise = BuildNoise();
+            BuildBorderMask();
 
             // Pad sharp desktop, downscale to 1/4, and pre-blur desktop slightly so desktop shapes
             // have an Acrylic/BeamNG ~10 px sigma blur while rain squares stay crisp rounded squares (~5.7 px sigma).
@@ -460,13 +634,16 @@ namespace FocusBlur
                     Marshal.Copy(IntPtr.Add(sd.Scan0, y * sd.Stride), deskCache, y * smallStride, smallStride);
                 smallDesk.UnlockBits(sd);
             }
-            // Desktop and rain are blurred together in BuildGlassComposite with BoxBlur(2, 3) (sigma ~9.8 px, matching v3).
-            // Pre-dim desktop bytes to 20%
+            BoxBlurBytes(deskCache, blurTmp, smallW, smallH, smallStride, BackgroundBlurRadius, BackgroundBlurPasses);
+            // Pre-dim desktop bytes
+            double deskDim = DeskDim;
+            if (Settings.BackgroundKeepFactor != 1.0)
+                deskDim *= Settings.BackgroundKeepFactor;
             for (int i = 0; i < deskCache.Length; i += 4)
             {
-                deskCache[i] = (byte)(deskCache[i] * DeskDim);
-                deskCache[i + 1] = (byte)(deskCache[i + 1] * DeskDim);
-                deskCache[i + 2] = (byte)(deskCache[i + 2] * DeskDim);
+                deskCache[i] = (byte)(deskCache[i] * deskDim);
+                deskCache[i + 1] = (byte)(deskCache[i + 1] * deskDim);
+                deskCache[i + 2] = (byte)(deskCache[i + 2] * deskDim);
                 deskCache[i + 3] = 255;
             }
         }
@@ -546,7 +723,6 @@ namespace FocusBlur
             long q1 = Stopwatch.GetTimestamp();
 
             int w = smallW, h = smallH, st = smallStride;
-            byte[] desk = deskCache;
             byte[] rbuf = rain.Buffer;
             byte[] comp = compBuf;
             int rainScale = (int)Math.Round(RainStrength * 256.0);
@@ -557,21 +733,18 @@ namespace FocusBlur
                 for (int x = 0; x < w; x++)
                 {
                     int i = row + x * 4;
-                    int vb = desk[i] + ((rbuf[i] * rainScale) >> 8);
-                    int vg = desk[i + 1] + ((rbuf[i + 1] * rainScale) >> 8);
-                    int vr = desk[i + 2] + ((rbuf[i + 2] * rainScale) >> 8);
-                    comp[i] = (byte)(vb > 255 ? 255 : vb);
-                    comp[i + 1] = (byte)(vg > 255 ? 255 : vg);
-                    comp[i + 2] = (byte)(vr > 255 ? 255 : vr);
+                    comp[i] = (byte)((rbuf[i] * rainScale) >> 8);
+                    comp[i + 1] = (byte)((rbuf[i + 1] * rainScale) >> 8);
+                    comp[i + 2] = (byte)((rbuf[i + 2] * rainScale) >> 8);
                     comp[i + 3] = 255;
                 }
             });
 
-            // Radius 2 x 3 passes at 1/4 res = ~9.8 px sigma on screen (exact same desktop blur variance as v3,
-            // and places the thin rain streaks softly behind the frosted glass like glass1).
+            // Rain keeps v7's radius 2, 3 passes at 1/4 resolution.
             BoxBlurBytes(comp, blurTmp, w, h, st, 2, 3);
             long q2 = Stopwatch.GetTimestamp();
 
+            if (borderMask != null) BuildRainLayer();
             GradeAndGrain(comp, w, h, st);
             long q3 = Stopwatch.GetTimestamp();
 
@@ -581,17 +754,28 @@ namespace FocusBlur
             TGrade += (q3 - q2) * f;
         }
 
-        void GradeAndGrain(byte[] px, int w, int h, int stride)
+        // Graded drops alone, as they appear over pure black. Used where the frame darkens the background.
+        void BuildRainLayer()
         {
-            byte[] nbuf = noise;
+            byte[] px = compBuf;
+            byte[] dst = rainLayer;
+            int w = smallW, h = smallH, stride = smallStride;
+            const float fullBase = Luminosity * LumLevel * 255f * 0.35f;
             Parallel.For(0, h, y =>
             {
                 int row = y * stride;
-                int ny = (y & (NoiseSize - 1)) * NoiseSize;
                 for (int x = 0; x < w; x++)
                 {
                     int i = row + x * 4;
                     float b = px[i], g = px[i + 1], r = px[i + 2];
+                    int rm = px[i];
+                    if (px[i + 1] > rm) rm = px[i + 1];
+                    if (px[i + 2] > rm) rm = px[i + 2];
+                    if (rm == 0)
+                    {
+                        dst[i] = 0; dst[i + 1] = 0; dst[i + 2] = 0; dst[i + 3] = 255;
+                        continue;
+                    }
                     float l = 0.0722f * b + 0.7152f * g + 0.2126f * r;
                     r = l + (r - l) * Saturation;
                     g = l + (g - l) * Saturation;
@@ -600,12 +784,82 @@ namespace FocusBlur
                     g = g * (1f - TintAmount) + g * TintG * TintAmount;
                     b = b * (1f - TintAmount) + b * TintB * TintAmount;
                     float l2 = 0.0722f * b + 0.7152f * g + 0.2126f * r;
-                    float lift = Luminosity * (LumLevel * 255f) * (0.35f + 0.65f * l2 / 255f);
+                    float rw = rm >= 40 ? 1f : rm / 40f;
+                    float lift = fullBase * rw + Luminosity * (LumLevel * 255f) * 0.65f * l2 / 255f;
+                    dst[i] = Clamp(b + lift);
+                    dst[i + 1] = Clamp(g + lift);
+                    dst[i + 2] = Clamp(r + lift);
+                    dst[i + 3] = 255;
+                }
+            });
+        }
+
+        void GradeAndGrain(byte[] px, int w, int h, int stride)
+        {
+            byte[] nbuf = noise;
+            byte[] desk = deskCache;
+            const float fullBase = Luminosity * LumLevel * 255f * 0.35f;
+            float darkBase = fullBase * BackgroundKeep;
+            if (Settings.BackgroundKeepFactor != 1.0)
+                darkBase = (float)(darkBase * Settings.BackgroundKeepFactor);
+            Parallel.For(0, h, y =>
+            {
+                int row = y * stride;
+                int ny = (y & (NoiseSize - 1)) * NoiseSize;
+                for (int x = 0; x < w; x++)
+                {
+                    int i = row + x * 4;
+                    int vb = desk[i] + px[i], vg = desk[i + 1] + px[i + 1], vr = desk[i + 2] + px[i + 2];
+                    float b = vb > 255 ? 255 : vb;
+                    float g = vg > 255 ? 255 : vg;
+                    float r = vr > 255 ? 255 : vr;
+                    float l = 0.0722f * b + 0.7152f * g + 0.2126f * r;
+                    r = l + (r - l) * Saturation;
+                    g = l + (g - l) * Saturation;
+                    b = l + (b - l) * Saturation;
+                    r = r * (1f - TintAmount) + r * TintR * TintAmount;
+                    g = g * (1f - TintAmount) + g * TintG * TintAmount;
+                    b = b * (1f - TintAmount) + b * TintB * TintAmount;
+                    float l2 = 0.0722f * b + 0.7152f * g + 0.2126f * r;
+
+                    // Deeper black background; restore the original lift where a raindrop is present
+                    // so the drop keeps its v7 brightness.
+                    int rm = px[i];
+                    if (px[i + 1] > rm) rm = px[i + 1];
+                    if (px[i + 2] > rm) rm = px[i + 2];
+                    float rw = rm >= 40 ? 1f : rm / 40f;
+                    float lift = darkBase + (fullBase - darkBase) * rw
+                        + Luminosity * (LumLevel * 255f) * 0.65f * l2 / 255f;
                     int gn = (nbuf[ny + (x & (NoiseSize - 1))] - 128) * GrainAmount / 128;
+                    if (Settings.BackgroundKeepFactor == 0.0 && rm == 0) gn = 0;
                     r += lift + gn; g += lift + gn; b += lift + gn;
                     px[i] = Clamp(b); px[i + 1] = Clamp(g); px[i + 2] = Clamp(r);
                 }
             });
+        }
+
+        static unsafe void ApplyGrayscale(Bitmap bmp)
+        {
+            if (Settings.Grayscale == 0) return;
+            BitmapData d = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                IntPtr p0 = d.Scan0;
+                int stride = d.Stride;
+                int w = bmp.Width, h = bmp.Height;
+                Parallel.For(0, h, y =>
+                {
+                    byte* row = (byte*)p0.ToPointer() + y * stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = x * 4;
+                        double luma = 0.2126 * row[i + 2] + 0.7152 * row[i + 1] + 0.0722 * row[i];
+                        byte gray = (byte)Math.Round(luma);
+                        row[i] = gray; row[i + 1] = gray; row[i + 2] = gray;
+                    }
+                });
+            }
+            finally { bmp.UnlockBits(d); }
         }
 
         static byte Clamp(float v)
@@ -686,6 +940,7 @@ namespace FocusBlur
             if (sy < 0) sy = 0;
             if (sx > maxSx) sx = maxSx;
             if (sy > maxSy) sy = maxSy;
+            layerSX = sx; layerSY = sy;
             if (dmapX0 == null)
             {
                 dmapX0 = new int[dw]; dmapX1 = new int[dw]; dmapWX = new int[dw];
@@ -771,12 +1026,189 @@ namespace FocusBlur
             dst.UnlockBits(dd);
         }
 
+
+        // Taskbar strips in bitmap coordinates (the bitmap is the virtual screen).
+        readonly List<Rectangle> taskbars = new List<Rectangle>();
+        public string BorderInfo = "";
+
+        void DetectTaskbars()
+        {
+            taskbars.Clear();
+            try
+            {
+                Rectangle vs = SystemInformation.VirtualScreen;
+                if (vs.Width != screenW || vs.Height != screenH)
+                {
+                    BorderInfo = "taskbar: skipped (image " + screenW + "x" + screenH + " != virtual screen " + vs.Width + "x" + vs.Height + ")";
+                    return;
+                }
+                foreach (Screen sc in Screen.AllScreens)
+                {
+                    Rectangle b = sc.Bounds, w = sc.WorkingArea;
+                    Rectangle t = Rectangle.Empty;
+                    if (w.Bottom < b.Bottom) t = new Rectangle(b.Left, w.Bottom, b.Width, b.Bottom - w.Bottom);
+                    else if (w.Top > b.Top) t = new Rectangle(b.Left, b.Top, b.Width, w.Top - b.Top);
+                    else if (w.Left > b.Left) t = new Rectangle(b.Left, b.Top, w.Left - b.Left, b.Height);
+                    else if (w.Right < b.Right) t = new Rectangle(w.Right, b.Top, b.Right - w.Right, b.Height);
+                    if (t.IsEmpty) continue;
+                    t.Offset(-vs.Left, -vs.Top);
+                    t.Intersect(new Rectangle(0, 0, screenW, screenH));
+                    if (!t.IsEmpty) taskbars.Add(t);
+                }
+                BorderInfo = "taskbar strips: " + taskbars.Count;
+                foreach (Rectangle t in taskbars) BorderInfo += " [" + t.X + "," + t.Y + " " + t.Width + "x" + t.Height + "]";
+            }
+            catch (Exception ex) { BorderInfo = "taskbar detection failed: " + ex.Message; }
+        }
+
+        // Shadow multiplier: 0 at the edge, near-black for the first ~40 px, then a long soft tail
+        // that eases into the scene with no visible band line.
+        static double ShadowCurve(double d, double width)
+        {
+            if (d <= 0) return 0;
+            if (d >= width) return 1;
+            double u = d / width;
+            double x = d / (width * (55.0 / 300.0));
+            double v = 1.0 - u;
+            double shadow = (1.0 + x) * Math.Exp(-x) * (v * v * v) * (1.0 + 3.0 * u);
+            return 1.0 - shadow;
+        }
+
+        void BuildBorderMask()
+        {
+            if (!BorderEnabled) { borderMask = null; return; }
+            DetectTaskbars();
+            int W = screenW, H = screenH;
+            double width = BorderWidthPx;
+            double rad = Math.Min(BorderCornerRadiusPx, Math.Min(W, H) / 2.0);
+
+            // Content rectangle: inset equally on all four edges by the taskbar thickness.
+            int cl = 0, ct = 0, cr = W, cb = H;
+            int tbThick = 0;
+            foreach (Rectangle t in taskbars)
+            {
+                if (t.Width >= t.Height)
+                {
+                    if (t.Top <= 0) ct = Math.Max(ct, t.Bottom); else cb = Math.Min(cb, t.Top);
+                    tbThick = Math.Max(tbThick, t.Height);
+                }
+                else
+                {
+                    if (t.Left <= 0) cl = Math.Max(cl, t.Right); else cr = Math.Min(cr, t.Left);
+                    tbThick = Math.Max(tbThick, t.Width);
+                }
+            }
+            int core = Settings.BlackoutTaskbar != 0
+                ? (tbThick > 0 ? tbThick : FallbackFrameCorePx)
+                : 0;
+            core = Math.Max(0, Math.Min(core, (Math.Min(W, H) - 2) / 2));
+            if (BorderWidthPx <= 0 && core == 0) { borderMask = null; return; }
+            cl = core; ct = core; cr = W - core; cb = H - core;
+            tbThick = core;
+            BorderInfo += " | uniform core: " + core + " px, feather: " + BorderWidthPx + " px";
+            rainLayer = new byte[smallStride * smallH];
+            borderBand = (int)Math.Ceiling(width) + tbThick + 2;
+            int feather = (int)Math.Ceiling(width) + 2;
+            borderLeft = Math.Min(W, cl + feather);
+            borderTop = Math.Min(H, ct + feather);
+            borderRight = Math.Max(0, cr - feather);
+            borderBottom = Math.Max(0, cb - feather);
+            borderMask = new byte[W * H];
+            for (int i = 0; i < borderMask.Length; i++) borderMask[i] = 255;
+            double cw = cr - cl, ch = cb - ct;
+            double crad = Math.Min(rad, Math.Min(cw, ch) / 2.0);
+            for (int y = 0; y < H; y++)
+            {
+                for (int x = 0; x < W; x++)
+                {
+                    bool inTaskbar = x < cl || x >= cr || y < ct || y >= cb;
+                    if (inTaskbar) { borderMask[y * W + x] = 0; continue; }
+                    double px = x + 0.5 - (cl + cw / 2.0);
+                    double py = y + 0.5 - (ct + ch / 2.0);
+                    double qx = Math.Abs(px) - (cw / 2.0 - crad);
+                    double qy = Math.Abs(py) - (ch / 2.0 - crad);
+                    double ox = Math.Max(qx, 0.0), oy = Math.Max(qy, 0.0);
+                    double sd = Math.Sqrt(ox * ox + oy * oy) + Math.Min(Math.Max(qx, qy), 0.0) - crad;
+                    double d = -sd; // distance inward from the content edge (screen edge or taskbar inner edge)
+                    borderMask[y * W + x] = (byte)Math.Round(ShadowCurve(d, width) * 255.0);
+                }
+            }
+        }
+
+        unsafe void ApplyBorder(Bitmap bmp)
+        {
+            if (borderMask == null) return;
+            int W = screenW, H = screenH;
+            byte[] mask = borderMask;
+            byte[] rainPx = rainLayer;
+            int sw = smallW, sh = smallH, ss = smallStride;
+            int sy = layerSY;
+            int[] mx0 = dmapX0, mx1 = dmapX1, mw = dmapWX;
+            BitmapData d = bmp.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            IntPtr p0 = d.Scan0;
+            int stride = d.Stride;
+            try
+            {
+                Parallel.For(0, H, y =>
+                {
+                    byte* row = (byte*)p0.ToPointer() + y * stride;
+                    int mr = y * W;
+                    float fy = (y + sy + 0.5f) / SquareRain.Scale - 0.5f;
+                    int y0 = (int)Math.Floor(fy);
+                    float wyf = fy - y0;
+                    int y1 = y0 + 1;
+                    if (y0 < 0) { y0 = 0; wyf = 0; }
+                    if (y1 >= sh) y1 = sh - 1;
+                    if (y0 >= sh) y0 = sh - 1;
+                    int wy = (int)(wyf * 256f + 0.5f);
+                    int iwy = 256 - wy;
+                    int r0 = y0 * ss, r1 = y1 * ss;
+                    bool edgeRow = y < borderTop || y >= borderBottom;
+                    int leftEnd = edgeRow ? W : borderLeft;
+                    // Two spans: the left span (or whole edge row), then the right span.
+                    for (int span = 0; span < 2; span++)
+                    {
+                        int start = span == 0 ? 0 : borderRight;
+                        int end = span == 0 ? leftEnd : W;
+                        if (span == 1 && edgeRow) break;
+                        if (span == 1 && start < leftEnd) start = leftEnd;
+                        for (int x = start; x < end; x++)
+                        {
+                            int m = mask[mr + x];
+                            if (m == 255) continue;
+                            int o = x * 4;
+                            int i00 = mx0[x], i10 = mx1[x];
+                            int wx = mw[x], iw = 256 - wx;
+                            for (int k = 0; k < 3; k++)
+                            {
+                                int a0 = rainPx[r0 + i00 + k], a1 = rainPx[r0 + i10 + k];
+                                int b0 = rainPx[r1 + i00 + k], b1 = rainPx[r1 + i10 + k];
+                                int rainValue = 0;
+                                if ((a0 | a1 | b0 | b1) != 0)
+                                {
+                                    int t0 = (a0 * iw + a1 * wx) >> 8;
+                                    int t1 = (b0 * iw + b1 * wx) >> 8;
+                                    rainValue = (t0 * iwy + t1 * wy) >> 8;
+                                }
+                                // Darken only the background beneath the drop; keep the drop at full brightness.
+                                int v = (row[o + k] * m + rainValue * (255 - m) + 127) / 255;
+                                row[o + k] = (byte)v;
+                            }
+                        }
+                    }
+                });
+            }
+            finally { bmp.UnlockBits(d); }
+        }
+
         public void PrepareStills()
         {
             BuildGlassComposite(IntroSeconds);
             if (glassStill == null)
                 glassStill = new Bitmap(screenW, screenH, PixelFormat.Format32bppArgb);
             UpscaleDirect(compBuf, glassStill, Pad, Pad);
+            ApplyBorder(glassStill);
+            ApplyGrayscale(glassStill);
         }
 
         public Bitmap RenderFrame(double progress, double t, double driftAmount)
@@ -790,6 +1222,8 @@ namespace FocusBlur
                 dx = (float)(dx * driftAmount);
                 dy = (float)(dy * driftAmount);
                 UpscaleDirect(compBuf, frame, Pad - (int)Math.Round(dx), Pad - (int)Math.Round(dy));
+                ApplyBorder(frame);
+                ApplyGrayscale(frame);
                 return frame;
             }
             if (progress <= 0.001)
@@ -1022,7 +1456,7 @@ namespace FocusBlur
         const int MoveThreshold = 12;
         const double IntroSeconds = Renderer.IntroSeconds;
         const double ExitSeconds = Renderer.ExitSeconds;
-        const string PerfLogPath = @"C:\Users\true\Documents\FocusBlur\live-perf.log";
+        static readonly string PerfLogPath = Path.Combine(Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location), "live-perf.log");
 
         [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint p);
         [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint p);
@@ -1278,6 +1712,8 @@ namespace FocusBlur
                     return new Bitmap(b);
                 }
             }
+            throw new FileNotFoundException("Off-screen test requires an existing desktop image", path);
+#pragma warning disable 162
             Rectangle vs = SystemInformation.VirtualScreen;
             log.AppendLine("desktop: captured virtual screen " + vs.Width + "x" + vs.Height + " (read only, nothing displayed)");
             return Renderer.Capture(vs);
@@ -1452,12 +1888,171 @@ namespace FocusBlur
 
         public static void Render(string outDir, string desktop)
         {
+            string wearBlack = Environment.GetEnvironmentVariable("FOCUSBLUR_RENDER_WEAR");
+            if (!string.IsNullOrEmpty(wearBlack))
+            {
+                RenderWearCheck(outDir, wearBlack);
+                return;
+            }
+            RenderPreview(outDir, desktop);
+        }
+
+
+        unsafe static void RenderWearCheck(string outDir, string blackPath)
+        {
+            StringBuilder log = new StringBuilder();
+            using (Bitmap shot = LoadDesktop(blackPath, log))
+            using (Renderer r = new Renderer(shot))
+            {
+                int W = r.screenW, H = r.screenH;
+                int block = 8, gw = W / block, gh = H / block;
+                double[] cols = new double[gw * 3];
+                double[] rows = new double[gh * 3];
+                Stopwatch sw = Stopwatch.StartNew();
+                int steps = 3000; // one complete 10-minute balance window at 5 fps
+                for (int step = 0; step < steps; step++)
+                {
+                    Bitmap bf = r.RenderFrame(1.0, step / 5.0, 1.0);
+                    BitmapData d = bf.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    IntPtr p0 = d.Scan0;
+                    int stride = d.Stride;
+                    Parallel.For(0, 4, part =>
+                    {
+                        int start = gh * part / 4, end = gh * (part + 1) / 4;
+                        long[] local = new long[gw * 3];
+                        byte* p = (byte*)p0.ToPointer();
+                        for (int by = start; by < end; by++)
+                        {
+                            long rb = 0, rg = 0, rr = 0;
+                            for (int y = by * block; y < (by + 1) * block; y++)
+                            {
+                                byte* q = p + y * stride;
+                                for (int bx = 0; bx < gw; bx++)
+                                {
+                                    int cb = 0, cg = 0, cr = 0;
+                                    for (int x = 0; x < block; x++, q += 4)
+                                    {
+                                        cb += q[0]; cg += q[1]; cr += q[2];
+                                    }
+                                    int ci = bx * 3;
+                                    local[ci] += cb; local[ci + 1] += cg; local[ci + 2] += cr;
+                                    rb += cb; rg += cg; rr += cr;
+                                }
+                            }
+                            rows[by * 3] += rb / (double)(gw * block * block);
+                            rows[by * 3 + 1] += rg / (double)(gw * block * block);
+                            rows[by * 3 + 2] += rr / (double)(gw * block * block);
+                        }
+                        lock (cols)
+                        {
+                            for (int k = 0; k < local.Length; k++)
+                                cols[k] += local[k] / (double)(gh * block * block);
+                        }
+                    });
+                    bf.UnlockBits(d);
+                    if (step % 300 == 0)
+                        File.WriteAllText(Path.Combine(outDir, "wear-progress.txt"), step + "/" + steps);
+                }
+                log.AppendLine("flat-black wear: 600 s at 5 fps, " + steps + " frames, 8 px columns");
+                string[] names = { "B", "G", "R" };
+                for (int k = 0; k < 4; k++)
+                {
+                    double[] c = new double[gw];
+                    double[] rr = new double[gh];
+                    for (int x = 0; x < gw; x++)
+                        c[x] = k < 3 ? cols[x * 3 + k] : 0.0722 * cols[x * 3] + 0.7152 * cols[x * 3 + 1] + 0.2126 * cols[x * 3 + 2];
+                    for (int y = 0; y < gh; y++)
+                        rr[y] = k < 3 ? rows[y * 3 + k] : 0.0722 * rows[y * 3] + 0.7152 * rows[y * 3 + 1] + 0.2126 * rows[y * 3 + 2];
+                    Emit(log, "  " + (k < 3 ? "channel " + names[k] : "luminance"), c, c, rr);
+                }
+
+                log.AppendLine("== edge vs center (luminance), border width " + Renderer.BorderWidthPx + " px, enabled " + Renderer.BorderEnabled);
+                {
+                    double[] lumCols = new double[gw];
+                    double[] lumRows = new double[gh];
+                    for (int x = 0; x < gw; x++) lumCols[x] = 0.0722 * cols[x * 3] + 0.7152 * cols[x * 3 + 1] + 0.2126 * cols[x * 3 + 2];
+                    for (int y = 0; y < gh; y++) lumRows[y] = 0.0722 * rows[y * 3] + 0.7152 * rows[y * 3 + 1] + 0.2126 * rows[y * 3 + 2];
+                    int[] widths = { 8, 16, 32, 60, 140 };
+                    double centerCols = 0; int nc = 0;
+                    for (int x = 0; x < gw; x++) { int px = x * block + block / 2; if (px >= 200 && px < W - 200) { centerCols += lumCols[x]; nc++; } }
+                    centerCols /= nc;
+                    double centerRows = 0; int nr = 0;
+                    for (int y = 0; y < gh; y++) { int py = y * block + block / 2; if (py >= 200 && py < H - 200) { centerRows += lumRows[y]; nr++; } }
+                    centerRows /= nr;
+                    foreach (int wpx in widths)
+                    {
+                        double e = 0; int ne = 0;
+                        for (int x = 0; x < gw; x++) { int px = x * block + block / 2; if (px < wpx || px >= W - wpx) { e += lumCols[x]; ne++; } }
+                        double er = 0; int ner = 0;
+                        for (int y = 0; y < gh; y++) { int py = y * block + block / 2; if (py < wpx || py >= H - wpx) { er += lumRows[y]; ner++; } }
+                        log.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                            "  outer {0,3} px: edge columns mean {1:F1} = {2:+0.00;-0.00}% of center columns ({3:F1}); edge rows mean {4:F1} = {5:+0.00;-0.00}% of center rows ({6:F1})",
+                            wpx, e / ne, (e / ne / centerCols - 1) * 100, centerCols, er / ner, (er / ner / centerRows - 1) * 100, centerRows));
+                    }
+                    StringBuilder prof = new StringBuilder("  column profile, first 24 blocks (8 px each), % of center: ");
+                    for (int x = 0; x < 24; x++) prof.Append(((lumCols[x] / centerCols - 1) * 100).ToString("+0.0;-0.0", CultureInfo.InvariantCulture) + " ");
+                    log.AppendLine(prof.ToString());
+                    StringBuilder prof2 = new StringBuilder("  row profile, first 24 blocks (8 px each), % of center: ");
+                    for (int y = 0; y < 24; y++) prof2.Append(((lumRows[y] / centerRows - 1) * 100).ToString("+0.0;-0.0", CultureInfo.InvariantCulture) + " ");
+                    log.AppendLine(prof2.ToString());
+                }
+
+                log.AppendLine("== v10 edge vs center, each channel (core + feather = up to 213 px; center starts at 250 px)");
+                for (int k = 0; k < 4; k++)
+                {
+                    double[] c = new double[gw], rr = new double[gh];
+                    for (int x = 0; x < gw; x++)
+                        c[x] = k < 3 ? cols[x * 3 + k] : 0.0722 * cols[x * 3] + 0.7152 * cols[x * 3 + 1] + 0.2126 * cols[x * 3 + 2];
+                    for (int y = 0; y < gh; y++)
+                        rr[y] = k < 3 ? rows[y * 3 + k] : 0.0722 * rows[y * 3] + 0.7152 * rows[y * 3 + 1] + 0.2126 * rows[y * 3 + 2];
+                    string line = "  " + (k < 3 ? "channel " + names[k] : "luminance") + ":";
+                    for (int axis = 0; axis < 2; axis++)
+                    {
+                        double[] v = axis == 0 ? c : rr;
+                        int n = v.Length;
+                        double center = 0; int nc = 0;
+                        for (int j = 0; j < n; j++)
+                        {
+                            int pp = j * block + block / 2;
+                            if (pp >= 250 && pp < n * block - 250) { center += v[j]; nc++; }
+                        }
+                        center /= nc;
+                        double coreL = 0, coreR = 0, inner = 0, inMin = double.MaxValue, inMax = double.MinValue;
+                        int nL = 0, nR = 0, ni = 0;
+                        for (int j = 0; j < n; j++)
+                        {
+                            int pp = j * block + block / 2;
+                            if (pp < 48) { coreL += v[j]; nL++; }
+                            if (pp >= n * block - 48) { coreR += v[j]; nR++; }
+                            if (pp >= 250 && pp < n * block - 250)
+                            {
+                                if (v[j] < inMin) inMin = v[j];
+                                if (v[j] > inMax) inMax = v[j];
+                            }
+                        }
+                        line += string.Format(CultureInfo.InvariantCulture,
+                            " | {0} center {1:F2}, first 48 px {2:+0.00;-0.00}%, last 48 px {3:+0.00;-0.00}%, center range {4:+0.00;-0.00}% to {5:+0.00;-0.00}%",
+                            axis == 0 ? "columns" : "rows", center / 3000.0,
+                            (coreL / nL / center - 1) * 100, (coreR / nR / center - 1) * 100,
+                            (inMin / center - 1) * 100, (inMax / center - 1) * 100);
+                    }
+                    log.AppendLine(line);
+                }
+                log.AppendLine("elapsed s: " + sw.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture));
+            }
+            File.WriteAllText(Path.Combine(outDir, "wear-log.txt"), log.ToString());
+        }
+
+        static void RenderPreview(string outDir, string desktop)
+        {
             StringBuilder log = new StringBuilder();
             using (Bitmap shot = LoadDesktop(desktop, log))
             using (Renderer r = new Renderer(shot))
             {
                 r.PrepareStills();
                 log.AppendLine("desktop mean luma: " + MeanLuma(shot).ToString("F2", CultureInfo.InvariantCulture));
+                log.AppendLine("priority: " + Process.GetCurrentProcess().PriorityClass);
+                log.AppendLine("border: enabled=" + Renderer.BorderEnabled + " width=" + Renderer.BorderWidthPx + " " + r.BorderInfo);
 
                 // Intro frames
                 double[] introT = { 0.0, 0.45, 0.9, 1.35, 1.8 };

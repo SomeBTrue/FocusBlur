@@ -3,3 +3,7 @@
 *.log
 glass_work/
 *.pdb
+*.dll
+*.obj
+bin/
+obj/

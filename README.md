@@ -18,6 +18,29 @@ FocusBlur was made for a 5120x1440 QD-OLED. The code adapts to the size of the c
 - **Even wear:** in the exposure simulation, every color channel stays within about 1.8% across columns per 10 minutes.
 - **Build:** the build command is unchanged.
 
+## What's new in v10
+
+- **Dark glass and rainbow rain:** the default look is dark frosted glass with rainbow rain falling behind it.
+- **Black frame:** a black frame with an inner shadow surrounds the screen.
+- **Taskbar blackout:** the taskbar area turns black to reduce the risk of OLED burn-in.
+- **Settings:** the screensaver reads its settings from `HKCU\Software\FocusBlur` and uses the v10 defaults when none are saved.
+
+## Installer kit
+
+The [installer kit](kit/src/) installs FocusBlur for the current user only, without administrator rights.
+
+- **Options:** grayscale, dimming, blur, border, taskbar blackout, rain intensity, rain density, rain color, and screensaver timeout.
+- **Controls:** the setup window has **Install**, **Preview**, and **Uninstall** buttons.
+- **Current behavior:** `/c` opens the setup window. The performance log is now written to `live-perf.log` next to the running screensaver.
+
+Build the kit from the repository folder in PowerShell with `kit/src/build.ps1`. This creates `kit/FocusBlurSetup.exe`, which contains the screensaver:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\kit\src\build.ps1
+```
+
+The kit code was written by Jarrod's local model (Mistral 5 Nano 95B via Magnitude) and reviewed and tested by ControlBot.
+
 ## Build
 
 Windows includes the .NET Framework 4 compiler. Run this from the repository folder in PowerShell:
